@@ -1,7 +1,7 @@
 # HNIC Toy Runtime
 
 The first runnable piece of HNIC (Human-Negotiated Intelligence Control).
-A toy, not a product — about 1,000 lines of Python that prove the
+A toy, not a product — about 2,100 lines of Python that prove the
 language runs. The book about it is *The Exact Frame*, by J.B. Bey.
 
 ## The idea in one sentence
@@ -172,7 +172,7 @@ Run the demo against it:
 python3 hnic.py --policy examples/policy.hnic --script examples/demo.hnic --backend dropbox --dropbox-root "/HNIC Test" --auto-approve --execute
 ```
 
-SEARCH lists the real files in `/clients`. The demo's SHARE, COPY,
+SEARCH lists the real files in `/clients`. The demo's SHARE, READ, COPY,
 and DELETE are refused on this backend, because only SEARCH is
 adapted — the log shows the refusal, and nothing is attempted.
 
