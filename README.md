@@ -61,16 +61,16 @@ perform the allowed actions.
   SHARE, the decision, and who approved it (`-` when nobody did,
   `auto` when `--auto-approve` answered). A READ and a SHARE no
   longer look the same in the log: the SHARE line carries `"verb":
-  "SHARE"` and `"recipient": "Ada Lovelace"`, while a READ line
+  "SHARE"` and `"recipient": "Mara Voss"`, while a READ line
   carries `"verb": "READ"` and no recipient field. Example lines:
-  `{"timestamp": "2026-11-27T17:12:03", "statement": "SHARE
-  /clients/contract-acme.txt WITH Ada Lovelace", "verb": "SHARE",
+  `{"timestamp": "2026-11-29T09:32:04", "statement": "SHARE
+  /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE",
   "decision": "auto-approved", "approver": "auto", "path":
-  "/clients/contract-acme.txt", "recipient": "Ada Lovelace"}` and
-  `{"timestamp": "2026-11-27T17:12:03", "statement": "SHARE
-  /clients/contract-acme.txt WITH Ada Lovelace", "verb": "SHARE",
+  "/clients/contract-acme.txt", "recipient": "Mara Voss"}` and
+  `{"timestamp": "2026-11-29T09:32:04", "statement": "SHARE
+  /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE",
   "outcome": "recorded-not-sent", "path":
-  "/clients/contract-acme.txt", "recipient": "Ada Lovelace"}`.
+  "/clients/contract-acme.txt", "recipient": "Mara Voss"}`.
   Read it back in plain words with `python3 hnic.py --read-log
   audit.log` — one plain sentence per line, so a non-engineer can
   read what happened without reading JSON.
