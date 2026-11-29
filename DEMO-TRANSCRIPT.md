@@ -156,17 +156,21 @@ The `y` run has two SHARE lines: the decision, then the outcome.
 
 **B — the stubs and the checkpoint.** A policy allowing SUMMARIZE,
 EXTRACT, and READ, run against a script with one of each plus a bare
-`REQUIRE approval` line: SUMMARIZE and EXTRACT both came back
-`needs-model` ("Needs a language model behind it — this toy has none,
-so nothing was done"), the checkpoint stopped and asked the human, and
-the READ printed the file.
+`REQUIRE approval` line: SUMMARIZE and EXTRACT were both allowed,
+then stopped at the model ("Not done — needs a language model
+behind it; this toy has none"), the checkpoint stopped and asked the
+human, and the READ printed the file. (This section was re-run
+November 29, 2026, after the model check moved to after the decision
+was logged.)
 
 ```
 SUMMARIZE /clients/contract-acme.txt
-  NEEDS-MODEL — needs a language model behind it
+  ALLOWED — policy says ALLOW SUMMARIZE IN /clients
+  Not done — needs a language model behind it; this toy has none.
 
 EXTRACT /clients/contract-acme.txt
-  NEEDS-MODEL — needs a language model behind it
+  ALLOWED — policy says ALLOW EXTRACT IN /clients
+  Not done — needs a language model behind it; this toy has none.
 
 REQUIRE approval
   Approval needed before: REQUIRE approval
