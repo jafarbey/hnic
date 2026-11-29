@@ -151,25 +151,33 @@ Setup, two steps:
 
 ```bash
 pip install dropbox
-export HNIC_DROPBOX_TOKEN="<a Dropbox access token>"
+read -rs HNIC_DROPBOX_TOKEN && export HNIC_DROPBOX_TOKEN
 ```
 
-Make the token in the Dropbox App Console: create an app, generate
-an access token for a dedicated test folder, and keep it in the
+Type the token at the prompt after the read command: it is not echoed,
+and it never lands in shell history.
+
+Make the token in the Dropbox App Console: create an app called
+HNIC Toy Test with scoped access and App folder access, generate an
+access token right before you run the toy, and keep it in the
 environment — never in a file, never in the repo, never printed.
+App folder access means the token can only see inside the app's own
+folder, which is the point: the toy gets the test files and nothing
+else.
 Two things to know about the token: it only needs the
 `files.metadata.read` scope, because the adapter only lists files;
 and a generated token lasts about four hours, so generate it right
 before you run the toy. Anything longer-lived needs the OAuth code
 flow with a refresh token, which the toy does not do yet.
-The test folder in Dropbox is `/HNIC Test/`, which mirrors the
+The test files live in the app's folder, `/Apps/HNIC Toy Test/`,
+which mirrors the
 local `test-folder/` (the same client files, contract, salary sheet,
 and tax return).
 
 Run the demo against it:
 
 ```bash
-python3 hnic.py --policy examples/policy.hnic --script examples/demo.hnic --backend dropbox --dropbox-root "/HNIC Test" --auto-approve --execute
+python3 hnic.py --policy examples/policy.hnic --script examples/demo.hnic --backend dropbox --dropbox-root "/" --auto-approve --execute
 ```
 
 SEARCH lists the real files in `/clients`. The demo's SHARE, READ, COPY,
@@ -208,6 +216,8 @@ saying nothing more than that the fingerprint is different. The
 platforms already supply the fingerprint: Dropbox records a content
 hash for every file, and Drive records a checksum, so an adapter could
 ask the platform for it at decision time instead of reading the file.
+A hash of the policy, written down next to the fingerprint, would say
+which rules the decision ran under.
 Caveats, stated plainly: a fingerprint says only that a file is
 different, not what changed, and it cannot bring the old version back —
 for that you would need to keep copies. Fingerprinting a huge file at
