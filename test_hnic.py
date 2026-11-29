@@ -118,8 +118,8 @@ class ToyTestCase(unittest.TestCase):
         with mock.patch("builtins.input",
                         return_value="y") as prompt:
             decision, out = self.run_line(
-                "SHARE /clients/contract.txt WITH Ada Lovelace",
-                rules, auto_approve=False, approver="Grace")
+                "SHARE /clients/contract.txt WITH Mara Voss",
+                rules, auto_approve=False, approver="Theo")
         self.assertEqual(decision, "denied")
         prompt.assert_not_called()
         self.assertNotIn("Approve?", out)
@@ -177,8 +177,8 @@ class ToyTestCase(unittest.TestCase):
         rules = self.rules("REQUIRE approval BEFORE SHARE\n"
                            "ALLOW SHARE IN /clients\n")
         decision, _ = self.run_line(
-            "SHARE /clients/contract.txt WITH Ada Lovelace",
-            rules, auto_approve=True, approver="Grace")
+            "SHARE /clients/contract.txt WITH Mara Voss",
+            rules, auto_approve=True, approver="Theo")
         self.assertEqual(decision, "auto-approved")
         outcomes = self.outcome_records()
         self.assertEqual(len(outcomes), 1)
@@ -186,9 +186,9 @@ class ToyTestCase(unittest.TestCase):
         self.assertEqual(outcome["outcome"], "recorded-not-sent")
         self.assertEqual(outcome["verb"], "SHARE")
         self.assertEqual(outcome["path"], "/clients/contract.txt")
-        self.assertEqual(outcome["recipient"], "Ada Lovelace")
+        self.assertEqual(outcome["recipient"], "Mara Voss")
         self.assertEqual(outcome["statement"],
-                         "SHARE /clients/contract.txt WITH Ada Lovelace")
+                         "SHARE /clients/contract.txt WITH Mara Voss")
         # The decision line names the same path and recipient.
         decision_record = self.decision_records()[-1]
         self.assertEqual(decision_record["path"], outcome["path"])
@@ -245,7 +245,7 @@ class ToyTestCase(unittest.TestCase):
             execute=False)
         self.assertEqual(decision, "dry-run:allowed")
         decision, _ = self.run_line(
-            "SHARE /clients/contract.txt WITH Ada Lovelace",
+            "SHARE /clients/contract.txt WITH Mara Voss",
             rules, execute=False)
         self.assertEqual(decision, "dry-run:needs-approval")
         self.assertEqual(self.outcome_records(), [])
@@ -258,15 +258,15 @@ class ToyTestCase(unittest.TestCase):
         log_path = os.path.join(self.tmp.name, "sample.log")
         write(log_path,
               '{"timestamp": "2026-11-27T12:00:00", "statement": '
-              '"SHARE /clients/contract.txt WITH Ada Lovelace", '
+              '"SHARE /clients/contract.txt WITH Mara Voss", '
               '"verb": "SHARE", "decision": "auto-approved", '
               '"approver": "auto", "path": "/clients/contract.txt", '
-              '"recipient": "Ada Lovelace"}\n'
+              '"recipient": "Mara Voss"}\n'
               '{"timestamp": "2026-11-27T12:00:01", "statement": '
-              '"SHARE /clients/contract.txt WITH Ada Lovelace", '
+              '"SHARE /clients/contract.txt WITH Mara Voss", '
               '"verb": "SHARE", "outcome": "recorded-not-sent", '
               '"path": "/clients/contract.txt", '
-              '"recipient": "Ada Lovelace"}\n'
+              '"recipient": "Mara Voss"}\n'
               'this is not json\n'
               '{"timestamp": "2026-11-27T12:00:02", "statement": '
               '"READ /finance/salaries.csv", "verb": "READ", '
@@ -278,10 +278,10 @@ class ToyTestCase(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         out = result.stdout
         self.assertIn("Auto-approved for the demo, no human involved: "
-                      "share /clients/contract.txt with Ada Lovelace.",
+                      "share /clients/contract.txt with Mara Voss.",
                       out)
         self.assertIn("Recorded, not sent: the runtime recorded share "
-                      "/clients/contract.txt with Ada Lovelace, and "
+                      "/clients/contract.txt with Mara Voss, and "
                       "nothing was sent.", out)
         self.assertIn("Skipped: line 3 is not a readable audit line.",
                       out)
@@ -360,19 +360,19 @@ class ToyTestCase(unittest.TestCase):
         # Problem 4: --auto-approve records "auto-approved", never
         # "approved-by-human", and the approver field says "auto" —
         # no person's name is attached to an approval nobody gave.
-        # The approver here is "Grace", not "Ada": the statement
-        # shares WITH Ada Lovelace, and an approver named Ada would
+        # The approver here is "Theo", not "Mara": the statement
+        # shares WITH Mara Voss, and an approver named Mara would
         # make the "no name in the log" check meaningless.
         rules = self.rules("REQUIRE approval BEFORE SHARE\n"
                            "ALLOW SHARE IN /clients\n")
         decision, _ = self.run_line(
-            "SHARE /clients/contract.txt WITH Ada Lovelace",
-            rules, auto_approve=True, approver="Grace")
+            "SHARE /clients/contract.txt WITH Mara Voss",
+            rules, auto_approve=True, approver="Theo")
         self.assertEqual(decision, "auto-approved")
         records = self.decision_records()
         self.assertEqual(records[-1]["decision"], "auto-approved")
         self.assertEqual(records[-1]["approver"], "auto")
-        self.assertNotIn("Grace", self.log.getvalue())
+        self.assertNotIn("Theo", self.log.getvalue())
 
         # The decision line is written BEFORE the action: even when
         # the action then fails, the record is already there — and
@@ -404,22 +404,22 @@ class ToyTestCase(unittest.TestCase):
 
     def test_interactive_approval_records_approver(self):
         # A human who says yes is recorded by name; a no is a denial.
-        # The approver is "Grace", not "Ada": the statement shares
-        # WITH Ada Lovelace, so a name check against "Ada" would
+        # The approver is "Theo", not "Mara": the statement shares
+        # WITH Mara Voss, so a name check against "Mara" would
         # pass on the recipient alone.
         rules = self.rules("REQUIRE approval BEFORE SHARE\n"
                            "ALLOW SHARE IN /clients\n")
         with mock.patch("builtins.input", return_value="y"):
             decision, _ = self.run_line(
-                "SHARE /clients/contract.txt WITH Ada Lovelace",
-                rules, approver="Grace")
+                "SHARE /clients/contract.txt WITH Mara Voss",
+                rules, approver="Theo")
         self.assertEqual(decision, "approved-by-human")
         self.assertEqual(self.decision_records()[-1]["approver"],
-                         "Grace")
+                         "Theo")
         with mock.patch("builtins.input", return_value="n"):
             decision, _ = self.run_line(
-                "SHARE /clients/contract.txt WITH Ada Lovelace",
-                rules, approver="Grace")
+                "SHARE /clients/contract.txt WITH Mara Voss",
+                rules, approver="Theo")
         self.assertEqual(decision, "denied")
 
     def test_lowercase_keywords_and_missing_args(self):
@@ -430,8 +430,8 @@ class ToyTestCase(unittest.TestCase):
                            "ALLOW COPY IN /clients\n"
                            "ALLOW COPY IN /shared\n")
         decision, _ = self.run_line(
-            "SHARE /clients/contract.txt with Ada Lovelace",
-            rules, auto_approve=True, approver="Grace")
+            "SHARE /clients/contract.txt with Mara Voss",
+            rules, auto_approve=True, approver="Theo")
         self.assertEqual(decision, "auto-approved")
         decision, _ = self.run_line(
             "COPY /clients/contract.txt to /shared", rules)
@@ -570,25 +570,25 @@ class ToyTestCase(unittest.TestCase):
         # An auto-approval records "auto" in the approver field —
         # never a person's name, because no human approved anything.
         # A human approval still records the name. The approver is
-        # "Grace", not "Ada": the statement shares WITH Ada
-        # Lovelace, so "Ada" in the log would prove nothing.
+        # "Theo", not "Mara": the statement shares WITH Mara Voss,
+        # so "Mara" in the log would prove nothing.
         rules = self.rules("REQUIRE approval BEFORE SHARE\n"
                            "ALLOW SHARE IN /clients\n")
         decision, _ = self.run_line(
-            "SHARE /clients/contract.txt WITH Ada Lovelace",
-            rules, auto_approve=True, approver="Grace")
+            "SHARE /clients/contract.txt WITH Mara Voss",
+            rules, auto_approve=True, approver="Theo")
         self.assertEqual(decision, "auto-approved")
         record = self.decision_records()[-1]
         self.assertEqual(record["decision"], "auto-approved")
         self.assertEqual(record["approver"], "auto")
-        self.assertNotIn("Grace", self.log.getvalue())
+        self.assertNotIn("Theo", self.log.getvalue())
         with mock.patch("builtins.input", return_value="y"):
             decision, _ = self.run_line(
-                "SHARE /clients/contract.txt WITH Ada Lovelace",
-                rules, approver="Grace")
+                "SHARE /clients/contract.txt WITH Mara Voss",
+                rules, approver="Theo")
         self.assertEqual(decision, "approved-by-human")
         self.assertEqual(self.decision_records()[-1]["approver"],
-                         "Grace")
+                         "Theo")
 
     def test_approval_still_needs_allow(self):
         # An approval satisfies the REQUIRE rule, not the ALLOW
@@ -596,16 +596,16 @@ class ToyTestCase(unittest.TestCase):
         # ALLOW rule covers it.
         rules = self.rules("REQUIRE approval BEFORE SHARE\n")
         decision, out = self.run_line(
-            "SHARE /clients/contract.txt WITH Ada Lovelace",
-            rules, auto_approve=True, approver="Grace")
+            "SHARE /clients/contract.txt WITH Mara Voss",
+            rules, auto_approve=True, approver="Theo")
         self.assertEqual(decision, "denied")
         self.assertIn("no rule allows it", out)
         # With an ALLOW SHARE rule, the same approval goes through.
         rules = self.rules("REQUIRE approval BEFORE SHARE\n"
                            "ALLOW SHARE IN /clients\n")
         decision, _ = self.run_line(
-            "SHARE /clients/contract.txt WITH Ada Lovelace",
-            rules, auto_approve=True, approver="Grace")
+            "SHARE /clients/contract.txt WITH Mara Voss",
+            rules, auto_approve=True, approver="Theo")
         self.assertEqual(decision, "auto-approved")
 
     def test_case_insensitive_deny_matching(self):
@@ -675,13 +675,13 @@ class ToyTestCase(unittest.TestCase):
                            "REQUIRE approval BEFORE SHARE\n"
                            "ALLOW SHARE IN /clients\n")
         decision, _ = self.run_line(
-            "SHARE /clients/contract.txt WITH Ada Lovelace",
-            rules, auto_approve=True, approver="Grace")
+            "SHARE /clients/contract.txt WITH Mara Voss",
+            rules, auto_approve=True, approver="Theo")
         self.assertEqual(decision, "auto-approved")
         share = self.decision_records()[-1]
         self.assertEqual(share["verb"], "SHARE")
         self.assertEqual(share["path"], "/clients/contract.txt")
-        self.assertEqual(share["recipient"], "Ada Lovelace")
+        self.assertEqual(share["recipient"], "Mara Voss")
         self.assertEqual(share["decision"], "auto-approved")
         self.assertEqual(share["approver"], "auto")
 
