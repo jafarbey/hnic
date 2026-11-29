@@ -4,6 +4,11 @@ Recorded from real runs on November 27, 2026. The demo command first,
 then the dry run, then the extra checks that prove the rest of the
 runtime.
 
+Note (November 29, 2026): the share recipient's name was changed from
+Ada Lovelace to Mara Voss. The outputs below are the November 27 runs
+with that one name changed; a fresh run on November 29 gives the same
+outputs.
+
 ## The demo
 
 Command (from `~/workspace/hnic-toy-runtime/`):
@@ -26,10 +31,10 @@ SEARCH files IN /clients
   /clients/acme-contact.txt
   /clients/contract-acme.txt
 
-SHARE /clients/contract-acme.txt WITH Ada Lovelace
+SHARE /clients/contract-acme.txt WITH Mara Voss
   (auto-approved for the demo)
   AUTO-APPROVED — auto-approved for the demo (policy says REQUIRE approval BEFORE SHARE)
-  Shared /clients/contract-acme.txt with Ada Lovelace (recorded — no adapter yet, nothing was sent).
+  Shared /clients/contract-acme.txt with Mara Voss (recorded — no adapter yet, nothing was sent).
 
 READ /finance/salaries.csv
   DENIED — policy says DENY READ IN /finance
@@ -74,15 +79,15 @@ cannot forge a new column:
 ```
 {"timestamp": "2026-11-27T17:12:03", "statement": "SEARCH files IN /clients", "verb": "SEARCH", "decision": "allowed", "approver": "-", "path": "/clients"}
 {"timestamp": "2026-11-27T17:12:03", "statement": "SEARCH files IN /clients", "verb": "SEARCH", "outcome": "done", "path": "/clients"}
-{"timestamp": "2026-11-27T17:12:03", "statement": "SHARE /clients/contract-acme.txt WITH Ada Lovelace", "verb": "SHARE", "decision": "auto-approved", "approver": "auto", "path": "/clients/contract-acme.txt", "recipient": "Ada Lovelace"}
-{"timestamp": "2026-11-27T17:12:03", "statement": "SHARE /clients/contract-acme.txt WITH Ada Lovelace", "verb": "SHARE", "outcome": "recorded-not-sent", "path": "/clients/contract-acme.txt", "recipient": "Ada Lovelace"}
+{"timestamp": "2026-11-27T17:12:03", "statement": "SHARE /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE", "decision": "auto-approved", "approver": "auto", "path": "/clients/contract-acme.txt", "recipient": "Mara Voss"}
+{"timestamp": "2026-11-27T17:12:03", "statement": "SHARE /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE", "outcome": "recorded-not-sent", "path": "/clients/contract-acme.txt", "recipient": "Mara Voss"}
 {"timestamp": "2026-11-27T17:12:03", "statement": "READ /finance/salaries.csv", "verb": "READ", "decision": "denied", "approver": "-", "path": "/finance/salaries.csv"}
 {"timestamp": "2026-11-27T17:12:03", "statement": "COPY /clients/contract-acme.txt TO /shared", "verb": "COPY", "decision": "denied", "approver": "-", "path": "/clients/contract-acme.txt", "destination": "/shared/contract-acme.txt"}
 {"timestamp": "2026-11-27T17:12:03", "statement": "DELETE /clients/acme-contact.txt", "verb": "DELETE", "decision": "denied", "approver": "-", "path": "/clients/acme-contact.txt"}
 ```
 
 A READ and a SHARE no longer look the same in the log: the SHARE
-line carries `"verb": "SHARE"` and `"recipient": "Ada Lovelace"`,
+line carries `"verb": "SHARE"` and `"recipient": "Mara Voss"`,
 while the READ line carries `"verb": "READ"` and no recipient field
 at all. And the SHARE now has two lines: the decision says it was
 auto-approved, and the outcome line says it was recorded and
@@ -105,9 +110,9 @@ SEARCH files IN /clients
   /clients/acme-contact.txt
   /clients/contract-acme.txt
 
-SHARE /clients/contract-acme.txt WITH Ada Lovelace
+SHARE /clients/contract-acme.txt WITH Mara Voss
   DRY-RUN:NEEDS-APPROVAL — would stop and ask a human (policy says REQUIRE approval BEFORE SHARE)
-  Dry run — would share /clients/contract-acme.txt with Ada Lovelace once a human approves it; nothing was changed.
+  Dry run — would share /clients/contract-acme.txt with Mara Voss once a human approves it; nothing was changed.
 
 READ /finance/salaries.csv
   DRY-RUN:DENIED — policy says DENY READ IN /finance
@@ -134,8 +139,8 @@ With `n` piped in: the SHARE was `denied` (human said no) and
 nothing was shared.
 
 ```
-SHARE /clients/contract-acme.txt WITH Ada Lovelace
-  Approval needed before: SHARE /clients/contract-acme.txt WITH Ada Lovelace
+SHARE /clients/contract-acme.txt WITH Mara Voss
+  Approval needed before: SHARE /clients/contract-acme.txt WITH Mara Voss
   Approve? [y/n]   APPROVED-BY-HUMAN — human approved (policy says REQUIRE approval BEFORE SHARE)
 ```
 
@@ -144,9 +149,9 @@ Audit lines from the two runs — the `y` run names the approver, the
 The `y` run has two SHARE lines: the decision, then the outcome.
 
 ```
-{"timestamp": "2026-11-27T17:12:18", "statement": "SHARE /clients/contract-acme.txt WITH Ada Lovelace", "verb": "SHARE", "decision": "approved-by-human", "approver": "root", "path": "/clients/contract-acme.txt", "recipient": "Ada Lovelace"}
-{"timestamp": "2026-11-27T17:12:18", "statement": "SHARE /clients/contract-acme.txt WITH Ada Lovelace", "verb": "SHARE", "outcome": "recorded-not-sent", "path": "/clients/contract-acme.txt", "recipient": "Ada Lovelace"}
-{"timestamp": "2026-11-27T17:12:18", "statement": "SHARE /clients/contract-acme.txt WITH Ada Lovelace", "verb": "SHARE", "decision": "denied", "approver": "-", "path": "/clients/contract-acme.txt", "recipient": "Ada Lovelace"}
+{"timestamp": "2026-11-27T17:12:18", "statement": "SHARE /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE", "decision": "approved-by-human", "approver": "root", "path": "/clients/contract-acme.txt", "recipient": "Mara Voss"}
+{"timestamp": "2026-11-27T17:12:18", "statement": "SHARE /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE", "outcome": "recorded-not-sent", "path": "/clients/contract-acme.txt", "recipient": "Mara Voss"}
+{"timestamp": "2026-11-27T17:12:18", "statement": "SHARE /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE", "decision": "denied", "approver": "-", "path": "/clients/contract-acme.txt", "recipient": "Mara Voss"}
 ```
 
 **B — the stubs and the checkpoint.** A policy allowing SUMMARIZE,
@@ -277,7 +282,7 @@ would refuse anyway. The audit log holds exactly one line for it,
 the decision; nothing was attempted, so there is no outcome line.
 
 ```
-SHARE /clients/contract.txt WITH Ada Lovelace
+SHARE /clients/contract.txt WITH Mara Voss
   DENIED — no rule allows it
 ```
 
@@ -338,7 +343,7 @@ line at all.
 
 ```
 {"timestamp": "2026-11-27T17:12:03", "statement": "SEARCH files IN /clients", "verb": "SEARCH", "outcome": "done", "path": "/clients"}
-{"timestamp": "2026-11-27T17:12:03", "statement": "SHARE /clients/contract-acme.txt WITH Ada Lovelace", "verb": "SHARE", "outcome": "recorded-not-sent", "path": "/clients/contract-acme.txt", "recipient": "Ada Lovelace"}
+{"timestamp": "2026-11-27T17:12:03", "statement": "SHARE /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE", "outcome": "recorded-not-sent", "path": "/clients/contract-acme.txt", "recipient": "Mara Voss"}
 ```
 
 `--read-log` prints the same log in plain words, one sentence per
@@ -349,8 +354,8 @@ what happened after:
 $ python3 hnic.py --read-log audit.log
 The runtime allowed this: search /clients.
 It happened: the runtime searched /clients.
-Auto-approved for the demo, no human involved: share /clients/contract-acme.txt with Ada Lovelace.
-Recorded, not sent: the runtime recorded share /clients/contract-acme.txt with Ada Lovelace, and nothing was sent.
+Auto-approved for the demo, no human involved: share /clients/contract-acme.txt with Mara Voss.
+Recorded, not sent: the runtime recorded share /clients/contract-acme.txt with Mara Voss, and nothing was sent.
 The runtime refused this: read /finance/salaries.csv.
 The runtime refused this: copy /clients/contract-acme.txt to /shared/contract-acme.txt.
 The runtime refused this: delete /clients/acme-contact.txt.
