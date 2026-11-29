@@ -1,4 +1,4 @@
 Acme Corp — client contact
-Name: Ada Lovelace
-Email: ada@acme.example
+Name: Mara Voss
+Email: mara@acme.example
 Account manager: J. Bey
