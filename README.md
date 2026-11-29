@@ -50,12 +50,15 @@ perform the allowed actions.
 - `audit.log` — created when you run it. One JSON object per line.
   The first line for a statement is the decision, written *before*
   the action runs, so a crash still leaves the record of what was
-  decided. After an allowed or approved action is attempted, a
+  decided. After an allowed or approved statement is handled, a
   second line records the outcome: `done`, `recorded-not-sent` for
   a SHARE (no adapter yet, so nothing leaves the machine), `failed:
   <error>` when the action raised, or `not-done-no-model` for
-  SUMMARIZE and EXTRACT. Denied, dry-run, and needs-approval
-  decisions get no outcome line — nothing was attempted. Each line
+  SUMMARIZE and EXTRACT (the decision was allowed, but the model is
+  not here, so nothing was done). Denied, dry-run, and
+  needs-approval decisions get no outcome line — nothing was
+  attempted. The one exception is a statement that needs a model:
+  nothing was done, and the outcome line says so. Each line
   names the verb, the resolved path actually touched (and the
   destination for COPY, MOVE, and RENAME), the recipient for
   SHARE, the decision, and who approved it (`-` when nobody did,
