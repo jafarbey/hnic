@@ -214,14 +214,16 @@ class ToyTestCase(unittest.TestCase):
                          "/shared/contract.txt")
 
     def test_outcome_line_not_done_no_model(self):
-        # SUMMARIZE and EXTRACT pass the policy check, then stop:
-        # the model is not here, so the outcome is not-done-no-model.
+        # SUMMARIZE and EXTRACT pass the policy check and the
+        # decision is logged as allowed; then the run stops, because
+        # the model is not here, so the outcome is
+        # not-done-no-model.
         rules = self.rules("ALLOW SUMMARIZE IN /clients\n"
                            "ALLOW EXTRACT IN /clients\n")
         for line in ("SUMMARIZE /clients/contract.txt",
                      "EXTRACT /clients/contract.txt"):
             decision, _ = self.run_line(line, rules)
-            self.assertEqual(decision, "needs-model", line)
+            self.assertEqual(decision, "allowed", line)
         outcomes = self.outcome_records()
         self.assertEqual(len(outcomes), 2)
         self.assertEqual([r["outcome"] for r in outcomes],
