@@ -112,6 +112,9 @@ import shlex
 import shutil
 import sys
 from datetime import datetime
+from types import SimpleNamespace
+
+import dropbox_adapter
 
 # Verbs the language knows. SEARCH takes "files" as its object;
 # the rest take a file path.
@@ -363,19 +366,25 @@ def policy_folder(root, resolved, is_folder=False):
     return "/" + parent if parent else "/"
 
 
-def resolve_statement(statement, root):
+def resolve_statement(statement, root, backend=None):
     """Resolve every path a statement touches, once.
 
     Returns (paths, error): paths is {"target": resolved path,
     "dest": resolved destination or None}; error is a string when a
     path escapes the root, else None. The same resolved paths are
-    used for the policy check and for the action.
+    used for the policy check and for the action. When the backend
+    is Dropbox, a SEARCH folder resolves against the Dropbox root,
+    not the local disk.
     """
     verb, args = statement.verb, statement.args
     paths = {"target": None, "dest": None}
     if verb == "SEARCH":
         folder = statement.target_folder()
-        resolved = resolve_path(root, folder)
+        if backend is not None and backend.name == "dropbox":
+            resolved = dropbox_adapter.resolve_dropbox_path(
+                root, folder)
+        else:
+            resolved = resolve_path(root, folder)
         if resolved is None:
             return None, f"folder escapes the folder: {folder!r}"
         paths["target"] = resolved
@@ -629,12 +638,24 @@ def would_do(statement):
     return statement.raw.lower()
 
 
-def run_statement(statement, root, paths):
+def run_statement(statement, root, paths, backend=None):
     """Carry out an allowed statement. Paths are already resolved."""
     verb = statement.verb
     args = statement.args
 
     if verb == "SEARCH":
+        if backend is not None and backend.name == "dropbox":
+            found = dropbox_adapter.list_files(
+                backend.client, paths["target"])
+            if found is None:
+                print(f"  Folder {statement.target_folder()} "
+                      f"not found.")
+                return
+            if not found:
+                print(f"  Nothing in {statement.target_folder()}.")
+            for path in found:
+                print(f"  {rel_display(path, root)}")
+            return
         full = paths["target"]
         if not os.path.isdir(full):
             print(f"  Folder {statement.target_folder()} not found.")
@@ -707,11 +728,13 @@ def run_statement(statement, root, paths):
 
 
 def run_one(statement, rules, root, log, execute, auto_approve,
-            approver):
+            approver, backend=None):
     """Run one statement: validate, resolve, decide, log, then act.
 
     The audit line is written BEFORE the action, so a crash still
-    leaves the record. Returns the decision as logged.
+    leaves the record. Returns the decision as logged. backend is
+    None for the local disk, or an object with .name == "dropbox"
+    and .client for Dropbox.
     """
     dry_run = not execute
     print(statement.raw)
@@ -727,8 +750,15 @@ def run_one(statement, rules, root, log, execute, auto_approve,
         if error is not None:
             decision, reason, who = "denied", \
                 f"incomplete: {error}", None
+        elif backend is not None and backend.name == "dropbox" \
+                and verb not in ("SEARCH", "REQUIRE"):
+            # SEARCH is the only verb the Dropbox adapter serves.
+            # Anything else is refused, and the refusal is logged
+            # like any other decision — nothing is attempted.
+            decision, reason, who = "denied", \
+                "not adapted to Dropbox yet — SEARCH only", None
         else:
-            paths, error = resolve_statement(statement, root)
+            paths, error = resolve_statement(statement, root, backend)
             if error is not None:
                 decision, reason, who = "denied", error, None
             elif verb in ("COPY", "MOVE", "RENAME") and \
@@ -780,7 +810,7 @@ def run_one(statement, rules, root, log, execute, auto_approve,
             print("  (Add --execute to actually do it.)")
         else:
             try:
-                run_statement(statement, root, paths)
+                run_statement(statement, root, paths, backend)
             except OSError as error:
                 # The decision line already said allowed. Say what
                 # failed and carry on with the next statement.
@@ -1004,18 +1034,40 @@ def main():
                         help="actually perform the allowed actions; "
                              "without it the run is dry and changes "
                              "nothing")
+    parser.add_argument("--backend", default="local",
+                        choices=["local", "dropbox"],
+                        help="where the files live: the local disk "
+                             "(default) or Dropbox (SEARCH only, "
+                             "read-only)")
+    parser.add_argument("--dropbox-root", default=None,
+                        help="Dropbox folder the statements act on, "
+                             "when --backend is dropbox "
+                             "(e.g. /HNIC Test)")
     args = parser.parse_args()
 
     if args.read_log is not None:
         read_log_file(args.read_log)
         return
-    if not args.policy or not args.script or not args.root:
-        parser.error("--policy, --script, and --root are required "
+    if not args.policy or not args.script:
+        parser.error("--policy and --script are required "
                      "unless --read-log is given")
-
-    root = os.path.realpath(args.root)
-    if not os.path.isdir(root):
-        die(f"no such folder: {args.root}")
+    if args.backend == "dropbox":
+        if not args.dropbox_root:
+            parser.error("--dropbox-root is required when "
+                         "--backend is dropbox")
+        client, error = dropbox_adapter.build_client()
+        if error is not None:
+            die(error)
+        backend = SimpleNamespace(name="dropbox", client=client)
+        root = args.dropbox_root.rstrip("/") or "/"
+    else:
+        if not args.root:
+            parser.error("--root is required unless --read-log "
+                         "is given")
+        backend = None
+        root = os.path.realpath(args.root)
+        if not os.path.isdir(root):
+            die(f"no such folder: {args.root}")
     try:
         rules = parse_policy(args.policy)
     except OSError as error:
@@ -1029,7 +1081,10 @@ def main():
 
     print(f"Policy: {args.policy} ({len(rules)} rules)")
     print(f"Script: {args.script} ({len(statements)} statements)")
-    print(f"Folder: {args.root}")
+    if args.backend == "dropbox":
+        print(f"Folder: {root} (Dropbox — SEARCH only, read-only)")
+    else:
+        print(f"Folder: {args.root}")
     if args.execute:
         print("Mode: EXECUTE — allowed actions will actually happen.")
     else:
@@ -1041,7 +1096,7 @@ def main():
     with open(args.audit, "a") as log:
         for statement in statements:
             run_one(statement, rules, root, log, args.execute,
-                    args.auto_approve, approver)
+                    args.auto_approve, approver, backend)
             print()
 
     print(f"Audit trail: {args.audit}")
