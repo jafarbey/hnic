@@ -75,13 +75,16 @@ the file sits in and the folder the new name lands in.
 The audit trail is one JSON object per line. The first line for a
 statement is the decision, written BEFORE the action runs, so a
 crash still leaves the record of what was decided. After an
-allowed or approved action is attempted, a second line records
+allowed or approved statement is handled, a second line records
 the outcome: "done", "recorded-not-sent" for a SHARE (there is
 no adapter yet, so a share is recorded and nothing leaves the
 machine), "failed: <error>" when the action raised, or
-"not-done-no-model" for SUMMARIZE and EXTRACT (the model is not
-here). Denied, dry-run, and needs-approval decisions get no
-outcome line — nothing was attempted. Each line names the verb,
+"not-done-no-model" for SUMMARIZE and EXTRACT (the decision was
+allowed, but the model is not here, so nothing was done).
+Denied, dry-run, and needs-approval decisions get no outcome
+line — nothing was attempted. The one exception is a statement
+that needs a model: nothing was done, and the outcome line says
+so. Each line names the verb,
 the resolved path actually touched (and the destination for
 COPY, MOVE, and RENAME), the recipient for SHARE; the decision
 line also names the decision and the approver. JSON escaping is
@@ -740,13 +743,6 @@ def run_one(statement, rules, root, log, execute, auto_approve,
                 decision, reason, who = decide(
                     rules, pairs, statement, auto_approve, approver,
                     dry_run)
-                if decision in ("allowed", "approved-by-human",
-                                "auto-approved") \
-                        and verb in NEEDS_MODEL:
-                    # The model is not here. Say so, do not fake it.
-                    decision = "needs-model"
-                    reason = "needs a language model behind it"
-
     logged = decision if execute else f"dry-run:{decision}"
 
     # The decision goes down before anything happens, as one JSON
@@ -762,10 +758,17 @@ def run_one(statement, rules, root, log, execute, auto_approve,
     # The outcome goes down after the action is attempted, as a
     # second JSON line, so the log says what happened, not just
     # what was decided. Denied, dry-run, and needs-approval
-    # decisions get no outcome line — nothing was attempted.
+    # decisions get no outcome line — nothing was attempted. The
+    # one exception is a statement that needs a model: the
+    # decision was allowed, nothing was done, and the outcome
+    # line says so.
     outcome = None
-    if decision == "needs-model":
-        # The model is not here. Say so, do not fake it.
+    if decision in ("allowed", "approved-by-human", "auto-approved") \
+            and verb in NEEDS_MODEL:
+        # The model is not here. The decision is already logged
+        # as allowed; say what happened, do not fake it.
+        print("  Not done — needs a language model behind it; "
+              "this toy has none.")
         if execute:
             outcome = "not-done-no-model"
     elif decision in ("allowed", "approved-by-human", "auto-approved") \
@@ -923,6 +926,10 @@ def read_log_line(record):
         if decision == "auto-approved":
             return (f"Auto-approved for the demo, no human involved: "
                     f"{verb_phrase(record)}.")
+        # Older logs carry "needs-model" as a decision. The runtime
+        # no longer writes it — the decision is logged as allowed,
+        # and the outcome says not-done-no-model — but old logs
+        # still read back.
         if decision == "needs-model":
             return (f"Not done: the runtime needs a language model "
                     f"to {verb_phrase(record)}, and this toy has "
