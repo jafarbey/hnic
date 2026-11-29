@@ -49,7 +49,7 @@ Policy lines (one rule per line, plain words):
 Script lines (one statement per line, plain words):
     SEARCH files IN /clients
     READ /clients/contract-acme.txt
-    SHARE /clients/contract-acme.txt WITH Ada Lovelace
+    SHARE /clients/contract-acme.txt WITH Mara Voss
     COPY /clients/contract-acme.txt TO /shared
     MOVE /clients/contract-acme.txt TO /archive
     DELETE /clients/contract-acme.txt
