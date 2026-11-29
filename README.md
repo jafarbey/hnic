@@ -38,6 +38,10 @@ perform the allowed actions.
 
 - `hnic.py` — the runtime. Reads a policy file and a script, checks every
   statement against the policy *before* acting, and writes the audit trail.
+- `dropbox_adapter.py` — the Dropbox adapter: SEARCH only, read-only.
+  Lists files under a Dropbox folder through the Dropbox SDK. The
+  token comes from the `HNIC_DROPBOX_TOKEN` environment variable.
+  No write calls exist in this module.
 - `test_hnic.py` — the tests (stdlib unittest only). Run
   `python3 test_hnic.py` or `python3 -m unittest test_hnic -v`.
 - `examples/policy.hnic` — the policy, in HNIC: search is allowed
@@ -133,11 +137,97 @@ A malformed policy line fails closed with a clear one-line error, not a
 traceback: the policy is the safety core, so a half-read policy must
 not run.
 
+## Dropbox adapter (SEARCH only)
+
+The first real adapter: SEARCH runs against a Dropbox folder instead
+of a folder on the local disk. The policy check is unchanged and
+still runs first — a denied SEARCH never reaches Dropbox, and the
+tests prove it. Everything else stays local: on the Dropbox backend,
+any verb other than SEARCH (and the bare REQUIRE checkpoint) is
+refused with "not adapted to Dropbox yet — SEARCH only", and the
+refusal is logged like any other decision.
+
+Setup, two steps:
+
+```bash
+pip install dropbox
+export HNIC_DROPBOX_TOKEN="<a Dropbox access token>"
+```
+
+Make the token in the Dropbox App Console: create an app, generate
+an access token for a dedicated test folder, and keep it in the
+environment — never in a file, never in the repo, never printed.
+Two things to know about the token: it only needs the
+`files.metadata.read` scope, because the adapter only lists files;
+and a generated token lasts about four hours, so generate it right
+before you run the toy. Anything longer-lived needs the OAuth code
+flow with a refresh token, which the toy does not do yet.
+The test folder in Dropbox is `/HNIC Test/`, which mirrors the
+local `test-folder/` (the same client files, contract, salary sheet,
+and tax return).
+
+Run the demo against it:
+
+```bash
+python3 hnic.py --policy examples/policy.hnic --script examples/demo.hnic --backend dropbox --dropbox-root "/HNIC Test" --auto-approve --execute
+```
+
+SEARCH lists the real files in `/clients`. The demo's SHARE, COPY,
+and DELETE are refused on this backend, because only SEARCH is
+adapted — the log shows the refusal, and nothing is attempted.
+
+What this proves, and what it does not: it proves the translation —
+the same policy, the same decision, against real files in a real
+folder. It does not prove the token claim, because the toy runs in
+one process. The runtime as a separate process holding the token,
+with the agent talking to it over a socket, is the piece that makes
+"the agent never sees the token" true. That split is still to come.
+
 ## Honest limits
 
 - SUMMARIZE and EXTRACT are stubs. They print that they need a language
   model behind them and do not pretend to work.
-- SHARE is recorded, not sent — there are no Dropbox or Drive adapters yet.
+- SHARE is recorded, not sent — the Dropbox adapter serves SEARCH
+  only, read-only; there is no Drive adapter yet.
 - Approval is a terminal prompt, not a signed approval flow.
 - The policy language is small on purpose: ALLOW, DENY, and REQUIRE
   approval, with an optional IN folder. That is the whole toy.
+
+## Optional extensions
+
+Two designs are written up here, not built, so a builder can pick them
+up. They are optional. The book does not promise them.
+
+**A fingerprint of the file at decision time.** At the moment of the
+decision, the runtime takes a fingerprint of the file — a hash of its
+contents, for example SHA-256 — and writes it down next to the path in
+the decision line. A week later anyone can take the file's fingerprint
+again and compare. If the fingerprints match, the file is the one that
+went out. If they do not, the file changed, and the record says so by
+saying nothing more than that the fingerprint is different. The
+platforms already supply the fingerprint: Dropbox records a content
+hash for every file, and Drive records a checksum, so an adapter could
+ask the platform for it at decision time instead of reading the file.
+Caveats, stated plainly: a fingerprint says only that a file is
+different, not what changed, and it cannot bring the old version back —
+for that you would need to keep copies. Fingerprinting a huge file at
+every decision takes time. And a fingerprint of a short or guessable
+file can leak what the file is: for most files that is fine, and for a
+file whose contents are short enough to guess, the fingerprint is a
+clue, not a secret.
+
+**A hash-chained audit log.** Each line of the record carries the hash
+of the line before it, so every line is tied to the one that came
+before. Change one old line, and the line after it stops matching, and
+every line after that one stops matching too, all the way to the end.
+The tampering becomes visible the moment anyone checks the chain,
+because the break is in the record itself. Caveats: the chain makes
+cheating detectable, not impossible. Someone can still change the
+record — they just cannot hide it, unless they rewrite every line after
+the change as well, re-chaining the whole log from the point they
+touched. To prevent even that, the latest fingerprint would have to
+live somewhere the person changing the log cannot reach, which is more
+machinery than a toy.
+
+Both designs stay out of the grammar. They belong to the audit record
+only, and the book mentions them only in the audit chapter.
