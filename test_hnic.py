@@ -18,9 +18,11 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dropbox_adapter
 import hnic
 
 HNIC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -732,6 +734,203 @@ class ToyTestCase(unittest.TestCase):
         self.assertEqual(outcome["path"], "/clients/" + name)
         self.assertEqual(outcome["statement"], line)
         self.assertNotIn("decision", outcome)
+
+
+class FakeFile:
+    """A Dropbox file entry: path_display, and a size, which is how
+    the adapter tells a file from a folder."""
+
+    def __init__(self, path_display):
+        self.path_display = path_display
+        self.size = 10
+
+
+class FakeFolder:
+    """A Dropbox folder entry: a path, and no size."""
+
+    def __init__(self, path_display):
+        self.path_display = path_display
+
+
+class FakeResult:
+    """One page of a Dropbox list_folder answer."""
+
+    def __init__(self, entries, has_more=False, cursor=None):
+        self.entries = entries
+        self.has_more = has_more
+        self.cursor = cursor
+
+
+class ApiError(Exception):
+    """Stands in for dropbox.exceptions.ApiError: the adapter
+    recognizes it by class name, so the fake exercises the same
+    path as the real SDK error."""
+
+
+class FakeClient:
+    """A Dropbox client that serves canned pages and records every
+    call, so the tests can prove the policy is checked before
+    Dropbox is ever touched."""
+
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.calls = []
+
+    def files_list_folder(self, folder, recursive=True):
+        self.calls.append(("list", folder, recursive))
+        if isinstance(self.pages[0], Exception):
+            raise self.pages.pop(0)
+        return self.pages.pop(0)
+
+    def files_list_folder_continue(self, cursor):
+        self.calls.append(("continue", cursor))
+        return self.pages.pop(0)
+
+
+class DropboxAdapterTestCase(unittest.TestCase):
+    def setUp(self):
+        self.root = "/HNIC Test"
+        self.log = io.StringIO()
+
+    def backend(self, client):
+        return SimpleNamespace(name="dropbox", client=client)
+
+    def rules(self, text):
+        path = os.path.join(tempfile.gettempdir(), "policy.hnic")
+        with open(path, "w") as f:
+            f.write(text)
+        return hnic.parse_policy(path)
+
+    def run_line(self, line, rules, backend, execute=True):
+        path = os.path.join(tempfile.gettempdir(), "script.hnic")
+        with open(path, "w") as f:
+            f.write(line + "\n")
+        statements = hnic.parse_script(path)
+        self.assertEqual(len(statements), 1, line)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            decision = hnic.run_one(statements[0], rules, self.root,
+                                    self.log, execute, False, "tester",
+                                    backend)
+        return decision, out.getvalue()
+
+    def test_resolve_stays_inside_the_dropbox_root(self):
+        resolve = dropbox_adapter.resolve_dropbox_path
+        self.assertEqual(resolve("/HNIC Test", "/clients"),
+                         "/HNIC Test/clients")
+        self.assertEqual(resolve("/HNIC Test", "/clients/2026"),
+                         "/HNIC Test/clients/2026")
+        self.assertEqual(resolve("/HNIC Test", "/"), "/HNIC Test")
+        self.assertEqual(resolve("/HNIC Test", "/clients/../finance"),
+                         "/HNIC Test/finance")
+
+    def test_resolve_climbing_out_is_refused(self):
+        resolve = dropbox_adapter.resolve_dropbox_path
+        self.assertIsNone(resolve("/HNIC Test", "/../finance"))
+        self.assertIsNone(resolve("/HNIC Test", "/clients/../../x"))
+
+    def test_list_files_is_sorted_files_only_and_paged(self):
+        client = FakeClient([
+            FakeResult([FakeFile("/HNIC Test/clients/b.txt"),
+                        FakeFolder("/HNIC Test/clients/sub")],
+                       has_more=True, cursor="c1"),
+            FakeResult([FakeFile("/HNIC Test/clients/a.txt"),
+                        FakeFile("/HNIC Test/clients/sub/c.txt")]),
+        ])
+        found = dropbox_adapter.list_files(
+            client, "/HNIC Test/clients")
+        self.assertEqual(found, ["/HNIC Test/clients/a.txt",
+                                 "/HNIC Test/clients/b.txt",
+                                 "/HNIC Test/clients/sub/c.txt"])
+        self.assertEqual(client.calls,
+                         [("list", "/HNIC Test/clients", True),
+                          ("continue", "c1")])
+
+    def test_list_files_missing_folder_is_none(self):
+        client = FakeClient([ApiError("path/not_found/")])
+        self.assertIsNone(dropbox_adapter.list_files(
+            client, "/HNIC Test/nope"))
+
+    def test_list_files_other_api_error_becomes_oserror(self):
+        client = FakeClient([ApiError("internal_error")])
+        with self.assertRaises(OSError):
+            dropbox_adapter.list_files(client, "/HNIC Test/clients")
+
+    def test_search_allowed_lists_dropbox_files(self):
+        client = FakeClient([
+            FakeResult([FakeFile("/HNIC Test/clients/contract.txt"),
+                        FakeFile("/HNIC Test/clients/contact.txt")]),
+        ])
+        rules = self.rules("ALLOW SEARCH files IN /clients\n")
+        decision, out = self.run_line(
+            "SEARCH files IN /clients", rules, self.backend(client))
+        self.assertEqual(decision, "allowed")
+        self.assertIn("/clients/contact.txt", out)
+        self.assertIn("/clients/contract.txt", out)
+        self.assertEqual(len(client.calls), 1)
+        records = [json.loads(line) for line in
+                   self.log.getvalue().splitlines() if line.strip()]
+        self.assertEqual(records[0]["path"], "/clients")
+        self.assertEqual(records[0]["decision"], "allowed")
+        self.assertEqual(records[1]["outcome"], "done")
+
+    def test_search_denied_never_touches_dropbox(self):
+        # The policy is checked before the adapter is called: a
+        # denied SEARCH makes no Dropbox call at all.
+        client = FakeClient([
+            FakeResult([FakeFile("/HNIC Test/clients/contract.txt")]),
+        ])
+        rules = self.rules("DENY SEARCH IN /clients\n"
+                           "ALLOW SEARCH files IN /clients\n")
+        decision, out = self.run_line(
+            "SEARCH files IN /clients", rules, self.backend(client))
+        self.assertEqual(decision, "denied")
+        self.assertEqual(client.calls, [])
+
+    def test_search_escaping_the_root_is_denied(self):
+        client = FakeClient([
+            FakeResult([FakeFile("/HNIC Test/x.txt")]),
+        ])
+        rules = self.rules("ALLOW SEARCH files IN /clients\n")
+        decision, out = self.run_line(
+            "SEARCH files IN /../x", rules, self.backend(client))
+        self.assertEqual(decision, "denied")
+        self.assertEqual(client.calls, [])
+
+    def test_non_search_verb_is_refused_on_dropbox(self):
+        # SEARCH is the only verb the adapter serves. Anything else
+        # is refused, the refusal is logged, and Dropbox is never
+        # touched.
+        client = FakeClient([
+            FakeResult([FakeFile("/HNIC Test/clients/contract.txt")]),
+        ])
+        rules = self.rules("ALLOW READ IN /clients\n")
+        decision, out = self.run_line(
+            "READ /clients/contract.txt", rules,
+            self.backend(client))
+        self.assertEqual(decision, "denied")
+        self.assertIn("SEARCH only", out)
+        self.assertEqual(client.calls, [])
+
+    def test_build_client_without_a_token_says_so(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            client, error = dropbox_adapter.build_client()
+        self.assertIsNone(client)
+        self.assertIn("HNIC_DROPBOX_TOKEN", error)
+
+    def test_build_client_uses_the_token(self):
+        fake_dropbox = mock.Mock()
+        sentinel = object()
+        fake_dropbox.Dropbox.return_value = sentinel
+        with mock.patch.dict(
+                os.environ,
+                {"HNIC_DROPBOX_TOKEN": "test-token"}), \
+                mock.patch.dict(sys.modules,
+                                {"dropbox": fake_dropbox}):
+            client, error = dropbox_adapter.build_client()
+        self.assertIsNone(error)
+        self.assertIs(client, sentinel)
+        fake_dropbox.Dropbox.assert_called_once_with("test-token")
 
 
 if __name__ == "__main__":
