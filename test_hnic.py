@@ -28,6 +28,12 @@ import hnic
 HNIC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                     "hnic.py")
 
+try:
+    import dropbox
+    _HAS_DROPBOX_SDK = True
+except ImportError:
+    _HAS_DROPBOX_SDK = False
+
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -810,6 +816,12 @@ class ApiError(Exception):
     path as the real SDK error."""
 
 
+class AuthError(Exception):
+    """Stands in for dropbox.exceptions.AuthError: an expired or
+    invalid token. The adapter recognizes it by class name, so
+    the fake exercises the same path as the real SDK error."""
+
+
 class FakeClient:
     """A Dropbox client that serves canned pages and records every
     call, so the tests can prove the policy is checked before
@@ -898,6 +910,92 @@ class DropboxAdapterTestCase(unittest.TestCase):
         client = FakeClient([ApiError("internal_error")])
         with self.assertRaises(OSError):
             dropbox_adapter.list_files(client, "/HNIC Test/clients")
+
+    def test_auth_error_becomes_oserror(self):
+        # An expired token raises AuthError in the real SDK, which
+        # is not an OSError — but the adapter must still turn it
+        # into one, so the runtime logs a failed outcome instead
+        # of a traceback after the decision line.
+        client = FakeClient([AuthError("invalid_access_token")])
+        rules = self.rules("ALLOW SEARCH files IN /clients\n")
+        decision, out = self.run_line(
+            "SEARCH files IN /clients", rules, self.backend(client))
+        self.assertEqual(decision, "allowed")
+        self.assertNotIn("Traceback", out)
+        records = [json.loads(line) for line in
+                   self.log.getvalue().splitlines() if line.strip()]
+        outcomes = [r for r in records if "outcome" in r]
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0]["outcome"],
+                         "failed: invalid_access_token")
+
+    def test_root_search_uses_empty_path(self):
+        # Dropbox wants "" for the app-folder root, not "/": a
+        # root SEARCH with "/" fails as malformed_path.
+        client = FakeClient([
+            FakeResult([FakeFile("/HNIC Test/clients/a.txt")]),
+        ])
+        found = dropbox_adapter.list_files(client, "/")
+        self.assertEqual(found, ["/HNIC Test/clients/a.txt"])
+        self.assertEqual(client.calls, [("list", "", True)])
+
+    def test_not_found_uses_structured_error(self):
+        # The real SDK error carries the route error structured:
+        # a ListFolderError whose path lookup is not_found. A
+        # malformed path is a different lookup, and it must raise,
+        # not return None. The stand-ins below mirror that shape,
+        # so the test runs without the SDK.
+        class FakeLookup:
+            def __init__(self, not_found):
+                self._not_found = not_found
+
+            def is_not_found(self):
+                return self._not_found
+
+        class FakeRouteError:
+            def __init__(self, not_found):
+                self._lookup = FakeLookup(not_found)
+
+            def is_path(self):
+                return True
+
+            def get_path(self):
+                return self._lookup
+
+        def structured_error(not_found):
+            # A fake ApiError carrying the route error structured,
+            # the way the real SDK does: the class name stays
+            # ApiError, so the adapter recognizes it.
+            error = ApiError("path error")
+            error.error = FakeRouteError(not_found)
+            return error
+
+        client = FakeClient([structured_error(True)])
+        self.assertIsNone(dropbox_adapter.list_files(
+            client, "/HNIC Test/nope"))
+        client = FakeClient([structured_error(False)])
+        with self.assertRaises(OSError):
+            dropbox_adapter.list_files(client, "/HNIC Test/nope")
+
+    @unittest.skipUnless(_HAS_DROPBOX_SDK,
+                         "Dropbox SDK not installed")
+    def test_not_found_with_real_sdk_error(self):
+        # The same check against the real SDK's error shape.
+        from dropbox.exceptions import ApiError as RealApiError
+        from dropbox.files import ListFolderError, LookupError
+        missing = RealApiError(
+            "req1", ListFolderError.path(LookupError.not_found),
+            None, None)
+        client = FakeClient([missing])
+        self.assertIsNone(dropbox_adapter.list_files(
+            client, "/HNIC Test/nope"))
+        malformed = RealApiError(
+            "req2",
+            ListFolderError.path(LookupError.malformed_path("/")),
+            None, None)
+        client = FakeClient([malformed])
+        with self.assertRaises(OSError):
+            dropbox_adapter.list_files(client, "/HNIC Test/nope")
 
     def test_search_allowed_lists_dropbox_files(self):
         client = FakeClient([
