@@ -1,4 +1,0 @@
-Acme Corp — client contact
-Name: Mara Voss
-Email: mara@acme.example
-Account manager: J. Bey
