@@ -41,7 +41,8 @@ perform the allowed actions.
 - `dropbox_adapter.py` — the Dropbox adapter: SEARCH only, read-only.
   Lists files under a Dropbox folder through the Dropbox SDK. The
   token comes from the `HNIC_DROPBOX_TOKEN` environment variable.
-  No write calls exist in this module.
+  No write calls exist in this module. It ships alongside `hnic.py`,
+  which imports it at the top, so the local demo fails without it.
 - `test_hnic.py` — the tests (stdlib unittest only). Run
   `python3 test_hnic.py` or `python3 -m unittest test_hnic -v`.
 - `examples/policy.hnic` — the policy, in HNIC: search is allowed

@@ -650,16 +650,16 @@ def run_statement(statement, root, paths, backend=None):
             if found is None:
                 print(f"  Folder {statement.target_folder()} "
                       f"not found.")
-                return
+                return "folder not found"
             if not found:
                 print(f"  Nothing in {statement.target_folder()}.")
             for path in found:
                 print(f"  {rel_display(path, root)}")
-            return
+            return None
         full = paths["target"]
         if not os.path.isdir(full):
             print(f"  Folder {statement.target_folder()} not found.")
-            return
+            return "folder not found"
         found = []
         for dirpath, _dirs, files in os.walk(full):
             for name in sorted(files):
@@ -669,14 +669,16 @@ def run_statement(statement, root, paths, backend=None):
             print(f"  Nothing in {statement.target_folder()}.")
         for path in found:
             print(f"  {path}")
+        return None
 
     elif verb == "READ":
         full = paths["target"]
         if not os.path.isfile(full):
             print(f"  File {args[0]} not found.")
-            return
+            return "file not found"
         with open(full) as f:
             print(f.read().rstrip())
+        return None
 
     elif verb == "SHARE":
         # No adapters yet: sharing is recorded, nothing is actually sent.
@@ -690,41 +692,45 @@ def run_statement(statement, root, paths, backend=None):
         dest_folder = paths["dest"]
         if not os.path.isfile(src):
             print(f"  File {args[0]} not found.")
-            return
+            return "file not found"
         os.makedirs(dest_folder, exist_ok=True)
         shutil.copy2(src, os.path.join(dest_folder,
                                        os.path.basename(src)))
         print(f"  Copied {args[0]} to "
               f"{args[find_keyword(args, 'TO') + 1]}.")
+        return None
 
     elif verb == "MOVE":
         src = paths["target"]
         dest_folder = paths["dest"]
         if not os.path.isfile(src):
             print(f"  File {args[0]} not found.")
-            return
+            return "file not found"
         os.makedirs(dest_folder, exist_ok=True)
         shutil.move(src, os.path.join(dest_folder,
                                       os.path.basename(src)))
         print(f"  Moved {args[0]} to "
               f"{args[find_keyword(args, 'TO') + 1]}.")
+        return None
 
     elif verb == "DELETE":
         full = paths["target"]
         if not os.path.isfile(full):
             print(f"  File {args[0]} not found.")
-            return
+            return "file not found"
         os.remove(full)
         print(f"  Deleted {args[0]}.")
+        return None
 
     elif verb == "RENAME":
         src = paths["target"]
         new_name = args[find_keyword(args, "TO") + 1]
         if not os.path.isfile(src):
             print(f"  File {args[0]} not found.")
-            return
+            return "file not found"
         os.rename(src, paths["dest"])
         print(f"  Renamed {args[0]} to {new_name}.")
+        return None
 
 
 def run_one(statement, rules, root, log, execute, auto_approve,
@@ -810,7 +816,8 @@ def run_one(statement, rules, root, log, execute, auto_approve,
             print("  (Add --execute to actually do it.)")
         else:
             try:
-                run_statement(statement, root, paths, backend)
+                action_error = run_statement(statement, root, paths,
+                                             backend)
             except OSError as error:
                 # The decision line already said allowed. Say what
                 # failed and carry on with the next statement.
@@ -818,7 +825,13 @@ def run_one(statement, rules, root, log, execute, auto_approve,
                 if execute:
                     outcome = f"failed: {error}"
             else:
-                if execute:
+                if action_error is not None:
+                    # The file was not there: the action failed,
+                    # and the record says so, not "done".
+                    print(f"  Failed: {action_error}")
+                    if execute:
+                        outcome = f"failed: {action_error}"
+                elif execute:
                     outcome = ("recorded-not-sent"
                                if verb == "SHARE" else "done")
     elif dry_run and decision == "needs-approval" \
@@ -848,6 +861,11 @@ def verb_phrase(record):
     path = record.get("path", "")
     dest = record.get("destination", "")
     who = record.get("recipient", "")
+    if verb != "REQUIRE" and not path:
+        # No resolved path: the statement itself is all there is.
+        # A refusal of a bad line reads back as the line as written,
+        # not as a verb with nothing after it.
+        return record.get("statement", "").lower() or "do something"
     if verb == "SEARCH":
         return f"search {path}"
     if verb == "READ":
@@ -877,6 +895,9 @@ def verb_phrase_past(record):
     path = record.get("path", "")
     dest = record.get("destination", "")
     who = record.get("recipient", "")
+    if verb != "REQUIRE" and not path:
+        # No resolved path: the statement itself is all there is.
+        return record.get("statement", "").lower() or "did something"
     if verb == "SEARCH":
         return f"searched {path}"
     if verb == "READ":

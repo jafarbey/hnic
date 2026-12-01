@@ -302,6 +302,49 @@ class ToyTestCase(unittest.TestCase):
         self.assertIn("hnic: cannot read log file", missing.stderr)
         self.assertNotIn("Traceback", missing.stderr)
 
+    def test_missing_file_is_a_failure_not_done(self):
+        # A missing file is a failed action, not a success: the
+        # record must say what happened, and "done" would be a lie.
+        rules = self.rules("ALLOW READ IN /clients\n")
+        decision, out = self.run_line(
+            "READ /clients/missing.txt", rules)
+        self.assertEqual(decision, "allowed")
+        self.assertIn("not found", out)
+        outcomes = self.outcome_records()
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0]["outcome"],
+                         "failed: file not found")
+        # The read-back says it failed, not that it happened.
+        self.assertIn("It failed: the runtime tried to read "
+                      "/clients/missing.txt and it failed "
+                      "(file not found).",
+                      hnic.read_log_line(outcomes[0]))
+
+    def test_refusal_with_no_path_reads_the_raw_line(self):
+        # A refusal with no resolved path reads back as the line
+        # as written, not as a verb with nothing after it.
+        rules = self.rules("ALLOW SHARE IN /clients\n"
+                           "REQUIRE approval BEFORE SHARE\n")
+        decision, _ = self.run_line(
+            "SHARE /clients/contract.txt", rules)
+        self.assertEqual(decision, "denied")
+        record = self.decision_records()[-1]
+        self.assertNotIn("path", record)
+        self.assertEqual(
+            hnic.read_log_line(record),
+            "The runtime refused this: "
+            "share /clients/contract.txt.")
+
+        # A malformed line reads back the same way.
+        rules = self.rules("ALLOW READ IN /clients\n")
+        decision, _ = self.run_line('READ "/clients/oops', rules)
+        self.assertEqual(decision, "denied")
+        record = self.decision_records()[-1]
+        self.assertNotIn("path", record)
+        self.assertEqual(
+            hnic.read_log_line(record),
+            'The runtime refused this: read "/clients/oops.')
+
     def test_dotdot_bypass_denied(self):
         # Problem 1: READ /clients/../finance/salaries.csv must be
         # checked against /finance, not /clients, and denied.
