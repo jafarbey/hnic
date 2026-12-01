@@ -56,7 +56,7 @@ perform the allowed actions.
   the action runs, so a crash still leaves the record of what was
   decided. After an allowed or approved statement is handled, a
   second line records the outcome: `done`, `recorded-not-sent` for
-  a SHARE (no adapter yet, so nothing leaves the machine), `failed:
+  a SHARE (no adapter that sends yet, so nothing leaves the machine), `failed:
   <error>` when the action raised, or `not-done-no-model` for
   SUMMARIZE and EXTRACT (the decision was allowed, but the model is
   not here, so nothing was done). Denied, dry-run, and
