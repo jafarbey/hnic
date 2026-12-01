@@ -71,13 +71,13 @@ perform the allowed actions.
   "SHARE"` and `"recipient": "Mara Voss"`, while a READ line
   carries `"verb": "READ"` and no recipient field. Example lines:
   `{"timestamp": "2026-11-29T09:32:04", "statement": "SHARE
-  /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE",
+  /clients/contract-bartow.txt WITH Mara Voss", "verb": "SHARE",
   "decision": "auto-approved", "approver": "auto", "path":
-  "/clients/contract-acme.txt", "recipient": "Mara Voss"}` and
+  "/clients/contract-bartow.txt", "recipient": "Mara Voss"}` and
   `{"timestamp": "2026-11-29T09:32:04", "statement": "SHARE
-  /clients/contract-acme.txt WITH Mara Voss", "verb": "SHARE",
+  /clients/contract-bartow.txt WITH Mara Voss", "verb": "SHARE",
   "outcome": "recorded-not-sent", "path":
-  "/clients/contract-acme.txt", "recipient": "Mara Voss"}`.
+  "/clients/contract-bartow.txt", "recipient": "Mara Voss"}`.
   Read it back in plain words with `python3 hnic.py --read-log
   audit.log` — one plain sentence per line, so a non-engineer can
   read what happened without reading JSON.

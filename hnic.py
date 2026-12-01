@@ -48,15 +48,15 @@ Policy lines (one rule per line, plain words):
 
 Script lines (one statement per line, plain words):
     SEARCH files IN /clients
-    READ /clients/contract-acme.txt
-    SHARE /clients/contract-acme.txt WITH Mara Voss
-    COPY /clients/contract-acme.txt TO /shared
-    MOVE /clients/contract-acme.txt TO /archive
-    DELETE /clients/contract-acme.txt
-    RENAME /clients/contract-acme.txt TO contract-acme-v2.txt
+    READ /clients/contract-bartow.txt
+    SHARE /clients/contract-bartow.txt WITH Mara Voss
+    COPY /clients/contract-bartow.txt TO /shared
+    MOVE /clients/contract-bartow.txt TO /archive
+    DELETE /clients/contract-bartow.txt
+    RENAME /clients/contract-bartow.txt TO contract-bartow-v2.txt
     REQUIRE approval
-    SUMMARIZE /clients/contract-acme.txt
-    EXTRACT /clients/contract-acme.txt
+    SUMMARIZE /clients/contract-bartow.txt
+    EXTRACT /clients/contract-bartow.txt
 
 Decision order for every statement:
     1. A matching DENY rule refuses it.
