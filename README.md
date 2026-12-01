@@ -1,8 +1,9 @@
 # HNIC Toy Runtime
 
 The first runnable piece of HNIC (Human-Negotiated Intelligence Control).
-A toy, not a product — about 2,100 lines of Python that prove the
-language runs. The book about it is *The Exact Frame*, by J.B. Bey.
+A toy, not a product — about 2,400 lines of Python that prove the
+language runs: about 1,100 in the runtime, about 170 in the adapter,
+about 1,100 in the tests. The book about it is *The Exact Frame*, by J.B. Bey.
 
 ## The idea in one sentence
 
@@ -67,15 +68,15 @@ perform the allowed actions.
   names the verb, the resolved path actually touched (and the
   destination for COPY, MOVE, and RENAME), the recipient for
   SHARE, the decision, and who approved it (`-` when nobody did,
-  `auto` when `--auto-approve` answered). A READ and a SHARE no
-  longer look the same in the log: the SHARE line carries `"verb":
+  `auto` when `--auto-approve` answered). A READ and a SHARE do not
+  look the same in the log: the SHARE line carries `"verb":
   "SHARE"` and `"recipient": "Mara Voss"`, while a READ line
   carries `"verb": "READ"` and no recipient field. Example lines:
-  `{"timestamp": "2026-11-29T09:32:04", "statement": "SHARE
+  `{"timestamp": "2026-12-01T02:02:15", "statement": "SHARE
   /clients/contract-bartow.txt WITH Mara Voss", "verb": "SHARE",
   "decision": "auto-approved", "approver": "auto", "path":
   "/clients/contract-bartow.txt", "recipient": "Mara Voss"}` and
-  `{"timestamp": "2026-11-29T09:32:04", "statement": "SHARE
+  `{"timestamp": "2026-12-01T02:02:15", "statement": "SHARE
   /clients/contract-bartow.txt WITH Mara Voss", "verb": "SHARE",
   "outcome": "recorded-not-sent", "path":
   "/clients/contract-bartow.txt", "recipient": "Mara Voss"}`.
@@ -168,8 +169,10 @@ else.
 Two things to know about the token: it only needs the
 `files.metadata.read` scope, because the adapter only lists files;
 and a generated token lasts about four hours, so generate it right
-before you run the toy. Anything longer-lived needs the OAuth code
-flow with a refresh token, which the toy does not do yet.
+before you run the toy. When the token expires, the next SEARCH
+fails and the outcome line says so — a failed outcome, not a
+traceback. Anything longer-lived needs the OAuth code flow with a
+refresh token, which the toy does not do yet.
 The test files live in the app's folder, `/Apps/HNIC Toy Test/`,
 which mirrors the
 local `test-folder/` (the same client files, contract, salary sheet,

@@ -92,7 +92,7 @@ cannot forge a new column:
 {"timestamp": "2026-11-27T17:12:03", "statement": "DELETE /clients/bartow-contact.txt", "verb": "DELETE", "decision": "denied", "approver": "-", "path": "/clients/bartow-contact.txt"}
 ```
 
-A READ and a SHARE no longer look the same in the log: the SHARE
+A READ and a SHARE do not look the same in the log: the SHARE
 line carries `"verb": "SHARE"` and `"recipient": "Mara Voss"`,
 while the READ line carries `"verb": "READ"` and no recipient field
 at all. And the SHARE now has two lines: the decision says it was
