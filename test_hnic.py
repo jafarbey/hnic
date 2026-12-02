@@ -541,6 +541,49 @@ class ToyTestCase(unittest.TestCase):
         self.assertEqual(decision, "allowed")
         self.assertIn("contract.txt", out)
 
+    def test_parent_search_hides_deny_closed_child(self):
+        # DENY wins: a search of /clients must not list names
+        # inside /clients/2026 when a DENY SEARCH rule closes it.
+        write(os.path.join(self.root, "clients", "2026",
+                           "secret-2026.txt"), "secret\n")
+        rules = self.rules("ALLOW SEARCH files IN /clients\n"
+                           "DENY SEARCH IN /clients/2026\n")
+        decision, out = self.run_line("SEARCH files IN /clients",
+                                      rules)
+        self.assertEqual(decision, "allowed")
+        self.assertIn("contract.txt", out)
+        self.assertIn("contact.txt", out)
+        self.assertNotIn("secret-2026.txt", out)
+        self.assertNotIn("/clients/2026", out)
+
+    def test_direct_search_of_closed_child_still_denied(self):
+        # The DENY rule still refuses a search that names the
+        # closed folder itself.
+        write(os.path.join(self.root, "clients", "2026",
+                           "secret-2026.txt"), "secret\n")
+        rules = self.rules("ALLOW SEARCH files IN /clients\n"
+                           "DENY SEARCH IN /clients/2026\n")
+        decision, out = self.run_line(
+            "SEARCH files IN /clients/2026", rules)
+        self.assertEqual(decision, "denied")
+        self.assertNotIn("secret-2026.txt", out)
+
+    def test_parent_search_still_lists_allowed_child(self):
+        # Pruning must not overreach: a child folder with no DENY
+        # rule still shows its files in a search of the parent.
+        write(os.path.join(self.root, "clients", "2026",
+                           "secret-2026.txt"), "secret\n")
+        write(os.path.join(self.root, "clients", "2025",
+                           "open-2025.txt"), "open\n")
+        rules = self.rules("ALLOW SEARCH files IN /clients\n"
+                           "DENY SEARCH IN /clients/2026\n")
+        decision, out = self.run_line("SEARCH files IN /clients",
+                                      rules)
+        self.assertEqual(decision, "allowed")
+        self.assertIn("open-2025.txt", out)
+        self.assertIn("contract.txt", out)
+        self.assertNotIn("secret-2026.txt", out)
+
 
     def test_overwrite_refused(self):
         # Overwriting is a backdoor delete: COPY, MOVE, and RENAME
@@ -1014,6 +1057,67 @@ class DropboxAdapterTestCase(unittest.TestCase):
         self.assertEqual(records[0]["path"], "/clients")
         self.assertEqual(records[0]["decision"], "allowed")
         self.assertEqual(records[1]["outcome"], "done")
+
+    def test_dropbox_parent_search_hides_deny_closed_child(self):
+        # The same leak Patch 15 fixed on the local walk: a search
+        # of /clients must not list names inside /clients/2026
+        # when a DENY SEARCH rule closes it, even though Dropbox
+        # lists the whole tree in one recursive call.
+        client = FakeClient([
+            FakeResult([
+                FakeFile("/HNIC Test/clients/contract.txt"),
+                FakeFile("/HNIC Test/clients/contact.txt"),
+                FakeFile("/HNIC Test/clients/2026/secret-2026.txt"),
+            ]),
+        ])
+        rules = self.rules("ALLOW SEARCH files IN /clients\n"
+                           "DENY SEARCH IN /clients/2026\n")
+        decision, out = self.run_line(
+            "SEARCH files IN /clients", rules, self.backend(client))
+        self.assertEqual(decision, "allowed")
+        self.assertIn("/clients/contract.txt", out)
+        self.assertIn("/clients/contact.txt", out)
+        self.assertNotIn("secret-2026.txt", out)
+        self.assertNotIn("/clients/2026", out)
+
+    def test_dropbox_direct_search_of_closed_child_still_denied(self):
+        # The DENY rule still refuses a search that names the
+        # closed folder itself, and Dropbox is never touched.
+        client = FakeClient([
+            FakeResult([FakeFile(
+                "/HNIC Test/clients/2026/secret-2026.txt")]),
+        ])
+        rules = self.rules("ALLOW SEARCH files IN /clients\n"
+                           "DENY SEARCH IN /clients/2026\n")
+        decision, out = self.run_line(
+            "SEARCH files IN /clients/2026", rules,
+            self.backend(client))
+        self.assertEqual(decision, "denied")
+        self.assertNotIn("secret-2026.txt", out)
+        self.assertEqual(client.calls, [])
+
+    def test_dropbox_parent_search_still_lists_allowed_child(self):
+        # The filter must not overreach: a child folder with no
+        # DENY rule still shows its files in a search of the
+        # parent, and a file deeper under the closed folder stays
+        # hidden too.
+        client = FakeClient([
+            FakeResult([
+                FakeFile("/HNIC Test/clients/contract.txt"),
+                FakeFile("/HNIC Test/clients/2026/secret-2026.txt"),
+                FakeFile("/HNIC Test/clients/2026/jan/deep.txt"),
+                FakeFile("/HNIC Test/clients/2025/open-2025.txt"),
+            ]),
+        ])
+        rules = self.rules("ALLOW SEARCH files IN /clients\n"
+                           "DENY SEARCH IN /clients/2026\n")
+        decision, out = self.run_line(
+            "SEARCH files IN /clients", rules, self.backend(client))
+        self.assertEqual(decision, "allowed")
+        self.assertIn("/clients/contract.txt", out)
+        self.assertIn("/clients/2025/open-2025.txt", out)
+        self.assertNotIn("secret-2026.txt", out)
+        self.assertNotIn("deep.txt", out)
 
     def test_search_denied_never_touches_dropbox(self):
         # The policy is checked before the adapter is called: a

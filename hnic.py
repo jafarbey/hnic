@@ -510,6 +510,21 @@ def check_pairs(statement, paths, root):
     return pairs
 
 
+def folder_closed_for_search(rules, folder):
+    """True when a DENY SEARCH rule closes `folder`.
+
+    A search of a parent folder must not list names inside a
+    folder the policy closes: DENY wins, so the walk skips the
+    folder entirely instead of listing what is under it. The
+    folder itself is still searchable when no DENY rule matches
+    it — only the closed subfolders are pruned.
+    """
+    if not rules:
+        return False
+    outcome, _ = check_pair(rules, "SEARCH", folder)
+    return outcome == "deny"
+
+
 def pair_has_allow(rules, verb, folder):
     """True when some ALLOW rule matches this (verb, folder)."""
     for rule in rules:
@@ -638,8 +653,13 @@ def would_do(statement):
     return statement.raw.lower()
 
 
-def run_statement(statement, root, paths, backend=None):
-    """Carry out an allowed statement. Paths are already resolved."""
+def run_statement(statement, root, paths, backend=None, rules=None):
+    """Carry out an allowed statement. Paths are already resolved.
+
+    `rules` is the policy: a SEARCH walk skips any subfolder a
+    DENY SEARCH rule closes, so a search of a parent folder never
+    lists names the policy says stay hidden.
+    """
     verb = statement.verb
     args = statement.args
 
@@ -651,6 +671,19 @@ def run_statement(statement, root, paths, backend=None):
                 print(f"  Folder {statement.target_folder()} "
                       f"not found.")
                 return "folder not found"
+            # DENY wins, the same pruning the local walk does: a
+            # file under a subfolder a DENY SEARCH rule closes is
+            # never listed, so a search of the parent never shows
+            # names the policy says stay hidden. The Dropbox path
+            # is turned back into a policy path the same way the
+            # printed line is — rel_display strips the Dropbox
+            # root — and the file's folder is what is checked.
+            # The adapter stays policy-free: it only lists, and
+            # the decision about what may be shown lives here.
+            found = [path for path in found
+                     if not folder_closed_for_search(
+                         rules, os.path.dirname(
+                             rel_display(path, root)))]
             if not found:
                 print(f"  Nothing in {statement.target_folder()}.")
             for path in found:
@@ -661,7 +694,14 @@ def run_statement(statement, root, paths, backend=None):
             print(f"  Folder {statement.target_folder()} not found.")
             return "folder not found"
         found = []
-        for dirpath, _dirs, files in os.walk(full):
+        for dirpath, dirs, files in os.walk(full):
+            # DENY wins: do not descend into a subfolder a DENY
+            # SEARCH rule closes, so a search of the parent never
+            # lists names the policy says stay hidden.
+            dirs[:] = [d for d in dirs
+                       if not folder_closed_for_search(
+                           rules, "/" + os.path.relpath(
+                               os.path.join(dirpath, d), root))]
             for name in sorted(files):
                 found.append("/" + os.path.relpath(
                     os.path.join(dirpath, name), root))
@@ -817,7 +857,7 @@ def run_one(statement, rules, root, log, execute, auto_approve,
         else:
             try:
                 action_error = run_statement(statement, root, paths,
-                                             backend)
+                                             backend, rules)
             except OSError as error:
                 # The decision line already said allowed. Say what
                 # failed and carry on with the next statement.
