@@ -95,6 +95,16 @@ recorded with the name of the person who approved it
 records "auto" in the approver field, because no human approved
 anything.
 
+Every audit line also carries a hash chaining it to the line
+before it, and a fingerprint of the file it touches, when it
+touches a local file. The hash of a line covers all its other
+fields plus the previous line's hash, so changing any line after
+the fact breaks the chain at that line. --verify-log replays the
+chain and says where it breaks, or confirms it is intact. The
+fingerprint is a snapshot of the file's content as it stood when
+the decision was made; it is not re-checked later, because a
+file may legitimately change after the action.
+
 COPY, MOVE, and RENAME refuse when the destination already exists:
 overwriting is a backdoor delete, and this toy never overwrites.
 Policy matching ignores case, so a rule written for /finance also
@@ -106,15 +116,20 @@ model behind them and do not pretend to work.
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import shlex
 import shutil
+import socket
 import sys
+import tempfile
 from datetime import datetime
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import dropbox_adapter
+import mcp_adapter
 
 # Verbs the language knows. SEARCH takes "files" as its object;
 # the rest take a file path.
@@ -383,25 +398,31 @@ def resolve_statement(statement, root, backend=None):
         if backend is not None and backend.name == "dropbox":
             resolved = dropbox_adapter.resolve_dropbox_path(
                 root, folder)
+        elif backend is not None and backend.name == "mcp":
+            resolved = mcp_adapter.resolve_mcp_path(root, folder)
         else:
             resolved = resolve_path(root, folder)
         if resolved is None:
             return None, f"folder escapes the folder: {folder!r}"
         paths["target"] = resolved
         return paths, None
-    target = resolve_path(root, args[0])
+    if backend is not None and backend.name == "mcp":
+        resolve = mcp_adapter.resolve_mcp_path
+    else:
+        resolve = resolve_path
+    target = resolve(root, args[0])
     if target is None:
         return None, f"path escapes the folder: {args[0]!r}"
     paths["target"] = target
     if verb in ("COPY", "MOVE"):
-        dest = resolve_path(root, args[find_keyword(args, "TO") + 1])
+        dest = resolve(root, args[find_keyword(args, "TO") + 1])
         if dest is None:
             return None, ("destination escapes the folder: "
                           f"{args[find_keyword(args, 'TO') + 1]!r}")
         paths["dest"] = dest
     elif verb == "RENAME":
         new_name = args[find_keyword(args, "TO") + 1]
-        dest = resolve_path(
+        dest = resolve(
             root, os.path.join(os.path.dirname(args[0]), new_name))
         if dest is None:
             return None, f"new name escapes the folder: {new_name!r}"
@@ -425,12 +446,134 @@ def rel_display(resolved, root):
     return "/" + rel if rel != "." else "/"
 
 
-def audit_record(statement, paths, root, decision, who):
+# The audit trail is a hash chain: every entry carries the hash
+# of the entry before it, so a line changed after the fact breaks
+# the chain at that line. The first entry chains from GENESIS.
+GENESIS_HASH = "0" * 64
+
+
+def chain_hash(prev_hash, record):
+    """SHA-256 of the previous hash plus this entry's fields.
+
+    The hash covers every field of the record except "hash" and
+    "prev_hash" themselves, in a canonical order, so the same
+    record always hashes the same way. A fingerprint, when the
+    record carries one, is covered too — tampering with it breaks
+    the chain the same as tampering with any other field.
+    """
+    content = {key: value for key, value in record.items()
+               if key not in ("hash", "prev_hash")}
+    canonical = json.dumps(content, sort_keys=True,
+                           separators=(",", ":"))
+    return hashlib.sha256(
+        (prev_hash + canonical).encode("utf-8")).hexdigest()
+
+
+def file_fingerprint(path):
+    """SHA-256 of a file's content, or None when it is not a file.
+
+    Read in chunks, so a large file does not need to fit in
+    memory. A folder, a missing file, or an unreadable file has
+    no fingerprint.
+    """
+    if path is None or not os.path.isfile(path):
+        return None
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+class AuditLog:
+    """One audit trail file, kept as a hash chain.
+
+    Wraps a file handle. write_record adds "prev_hash" and "hash"
+    to the record and writes one JSON line; the next record chains
+    from this one. open() seeds the chain from the last line of an
+    existing file, so a trail appended across runs stays one
+    chain: a last line that already carries a hash seeds from it,
+    and a last line from before the chain (no hash field) seeds
+    from the SHA-256 of that raw line, so the chain still anchors
+    to the file's actual content.
+    """
+
+    GENESIS = GENESIS_HASH
+
+    def __init__(self, handle, prev_hash=None):
+        self.handle = handle
+        self.prev_hash = prev_hash if prev_hash is not None \
+            else self.GENESIS
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.handle.close()
+        return False
+
+    @classmethod
+    def open(cls, path):
+        """Open an audit file for appending, chaining from its
+        last line. A file that does not exist yet starts at
+        GENESIS."""
+        prev_hash = cls._seed_from(path)
+        handle = open(path, "a")
+        return cls(handle, prev_hash)
+
+    @staticmethod
+    def _seed_from(path):
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                if size == 0:
+                    return AuditLog.GENESIS
+                step = min(size, 65536)
+                f.seek(size - step)
+                tail = f.read().decode("utf-8", "replace")
+        except OSError:
+            return AuditLog.GENESIS
+        lines = [line for line in tail.splitlines() if line.strip()]
+        if not lines:
+            return AuditLog.GENESIS
+        last = lines[-1]
+        try:
+            record = json.loads(last)
+        except ValueError:
+            return hashlib.sha256(last.encode("utf-8")).hexdigest()
+        if isinstance(record, dict) and record.get("hash"):
+            return record["hash"]
+        return hashlib.sha256(last.encode("utf-8")).hexdigest()
+
+    def write_record(self, record):
+        """Add the chain fields and write one JSON line.
+
+        Returns the record as written, so a caller that needs the
+        hash can read it back.
+        """
+        record = dict(record)
+        record["prev_hash"] = self.prev_hash
+        record["hash"] = chain_hash(self.prev_hash, record)
+        self.handle.write(json.dumps(record) + "\n")
+        self.handle.flush()
+        self.prev_hash = record["hash"]
+        return record
+
+
+def audit_record(statement, paths, root, decision, who,
+                 fingerprint=None):
     """One audit line, as a dict to be written as JSON.
 
     Fields: timestamp, statement (the line as written), verb, path
     (the resolved path actually touched), destination (COPY, MOVE,
-    and RENAME only), recipient (SHARE only), decision, approver.
+    and RENAME only), recipient (SHARE only), decision, approver,
+    fingerprint (SHA-256 of the file's content as it stood when
+    the decision was made, when the statement touches a local
+    file), and the chain fields, added when the record is written.
     JSON escaping is what keeps the record honest: a path holding
     " | " or quotes is string content, never a new column. When
     nothing resolved — a bad statement, a path that escapes the
@@ -444,6 +587,8 @@ def audit_record(statement, paths, root, decision, who):
         "decision": decision,
         "approver": who or "-",
     }
+    if fingerprint is not None:
+        record["fingerprint"] = fingerprint
     if paths is not None:
         record["path"] = rel_display(paths["target"], root)
         if statement.verb in ("COPY", "MOVE", "RENAME"):
@@ -457,14 +602,18 @@ def audit_record(statement, paths, root, decision, who):
     return record
 
 
-def outcome_record(statement, paths, root, outcome):
+def outcome_record(statement, paths, root, outcome,
+                   fingerprint=None):
     """One outcome line, as a dict to be written as JSON.
 
     Written after an allowed or approved action is attempted, so
     the log says what happened, not just what was decided. Fields:
     timestamp, statement (the line as written), verb, outcome,
     path (the resolved path actually touched), destination (COPY,
-    MOVE, and RENAME only), recipient (SHARE only). The path,
+    MOVE, and RENAME only), recipient (SHARE only), fingerprint
+    (the same snapshot the decision line carried for this
+    statement), and the chain fields, added when the record is
+    written. The path,
     destination, and recipient match the decision line for the
     same statement, so the two lines pair up. Outcome values:
     "done", "recorded-not-sent" (SHARE — no adapter yet),
@@ -476,6 +625,8 @@ def outcome_record(statement, paths, root, outcome):
         "verb": statement.verb,
         "outcome": outcome,
     }
+    if fingerprint is not None:
+        record["fingerprint"] = fingerprint
     if paths is not None:
         record["path"] = rel_display(paths["target"], root)
         if statement.verb in ("COPY", "MOVE", "RENAME"):
@@ -653,6 +804,29 @@ def would_do(statement):
     return statement.raw.lower()
 
 
+def _print_remote_search(statement, root, rules, found):
+    """Print a remote SEARCH answer: the file paths the server
+    listed, as /clients/x.txt lines.
+
+    DENY wins, the same pruning the local walk does: a file under
+    a subfolder a DENY SEARCH rule closes is never listed, so a
+    search of the parent never shows names the policy says stay
+    hidden. The remote path is turned back into a policy path the
+    same way the printed line is — rel_display strips the backend
+    root — and the file's folder is what is checked. The adapter
+    stays policy-free: it only lists, and the decision about what
+    may be shown lives here.
+    """
+    found = [path for path in found
+             if not folder_closed_for_search(
+                 rules, os.path.dirname(rel_display(path, root)))]
+    if not found:
+        print(f"  Nothing in {statement.target_folder()}.")
+    for path in found:
+        print(f"  {rel_display(path, root)}")
+    return None
+
+
 def run_statement(statement, root, paths, backend=None, rules=None):
     """Carry out an allowed statement. Paths are already resolved.
 
@@ -665,30 +839,31 @@ def run_statement(statement, root, paths, backend=None, rules=None):
 
     if verb == "SEARCH":
         if backend is not None and backend.name == "dropbox":
-            found = dropbox_adapter.list_files(
-                backend.client, paths["target"])
+            if getattr(backend, "holder", None):
+                # The token lives in the holder process, not here:
+                # this side sends a folder and gets file paths
+                # back, and the token never crosses the socket.
+                found = holder_list_files(backend.holder,
+                                          paths["target"])
+            else:
+                found = dropbox_adapter.list_files(
+                    backend.client, paths["target"])
             if found is None:
                 print(f"  Folder {statement.target_folder()} "
                       f"not found.")
                 return "folder not found"
-            # DENY wins, the same pruning the local walk does: a
-            # file under a subfolder a DENY SEARCH rule closes is
-            # never listed, so a search of the parent never shows
-            # names the policy says stay hidden. The Dropbox path
-            # is turned back into a policy path the same way the
-            # printed line is — rel_display strips the Dropbox
-            # root — and the file's folder is what is checked.
-            # The adapter stays policy-free: it only lists, and
-            # the decision about what may be shown lives here.
-            found = [path for path in found
-                     if not folder_closed_for_search(
-                         rules, os.path.dirname(
-                             rel_display(path, root)))]
-            if not found:
-                print(f"  Nothing in {statement.target_folder()}.")
-            for path in found:
-                print(f"  {rel_display(path, root)}")
-            return None
+            return _print_remote_search(statement, root, rules, found)
+        elif backend is not None and backend.name == "mcp":
+            # The policy check already ran, in run_one, before
+            # this call — a denied SEARCH never reaches the
+            # server. The server's answer is a list of paths.
+            found = mcp_adapter.list_files(backend.client,
+                                           paths["target"])
+            if found is None:
+                print(f"  Folder {statement.target_folder()} "
+                      f"not found.")
+                return "folder not found"
+            return _print_remote_search(statement, root, rules, found)
         full = paths["target"]
         if not os.path.isdir(full):
             print(f"  Folder {statement.target_folder()} not found.")
@@ -713,6 +888,18 @@ def run_statement(statement, root, paths, backend=None, rules=None):
 
     elif verb == "READ":
         full = paths["target"]
+        if backend is not None and backend.name == "mcp":
+            # The policy check already ran, in run_one, before
+            # this call — a denied READ never reaches the server.
+            # A server failure (OSError) is an action error, so
+            # the outcome line says failed and the run continues.
+            try:
+                content = mcp_adapter.read_file(backend.client,
+                                                full)
+            except OSError as error:
+                return str(error)
+            print(content.rstrip())
+            return None
         if not os.path.isfile(full):
             print(f"  File {args[0]} not found.")
             return "file not found"
@@ -780,7 +967,10 @@ def run_one(statement, rules, root, log, execute, auto_approve,
     The audit line is written BEFORE the action, so a crash still
     leaves the record. Returns the decision as logged. backend is
     None for the local disk, or an object with .name == "dropbox"
-    and .client for Dropbox.
+    and .client for Dropbox. log is an AuditLog: the decision and
+    outcome lines are chained to the lines before them, and a
+    local file the statement touches is fingerprinted as it stood
+    when the decision was made.
     """
     dry_run = not execute
     print(statement.raw)
@@ -803,6 +993,13 @@ def run_one(statement, rules, root, log, execute, auto_approve,
             # like any other decision — nothing is attempted.
             decision, reason, who = "denied", \
                 "not adapted to Dropbox yet — SEARCH only", None
+        elif backend is not None and backend.name == "mcp" \
+                and verb not in ("SEARCH", "READ", "REQUIRE"):
+            # SEARCH and READ are the only verbs the MCP adapter
+            # serves. Anything else is refused here, before any
+            # call reaches the server.
+            decision, reason, who = "denied", \
+                "not adapted to MCP yet — SEARCH and READ only", None
         else:
             paths, error = resolve_statement(statement, root, backend)
             if error is not None:
@@ -821,14 +1018,25 @@ def run_one(statement, rules, root, log, execute, auto_approve,
                     dry_run)
     logged = decision if execute else f"dry-run:{decision}"
 
+    # The fingerprint is a snapshot of the file as it stood when
+    # the decision was made, so it is taken here, before anything
+    # happens, and the same value goes on the decision line and
+    # the outcome line for this statement. Only a local file has
+    # one: a remote backend has no file on this disk to hash, and
+    # a folder has no content to fingerprint.
+    fingerprint = None
+    if backend is None and paths is not None \
+            and paths["target"] is not None:
+        fingerprint = file_fingerprint(paths["target"])
+
     # The decision goes down before anything happens, as one JSON
-    # object per line. It names the verb, the resolved path actually
-    # touched, the recipient for SHARE, the decision, and who
-    # approved it — a path holding " | " or quotes cannot forge a
-    # column, because JSON escaping keeps it string content.
-    log.write(json.dumps(audit_record(statement, paths, root,
-                                     logged, who)) + "\n")
-    log.flush()
+    # object per line, chained to the line before it. It names the
+    # verb, the resolved path actually touched, the recipient for
+    # SHARE, the decision, and who approved it — a path holding
+    # " | " or quotes cannot forge a column, because JSON escaping
+    # keeps it string content.
+    log.write_record(audit_record(statement, paths, root,
+                                  logged, who, fingerprint))
     print(f"  {logged.upper()} — {reason}")
 
     # The outcome goes down after the action is attempted, as a
@@ -880,11 +1088,108 @@ def run_one(statement, rules, root, log, execute, auto_approve,
         print(f"  Dry run — would {would_do(statement)} once a "
               f"human approves it; nothing was changed.")
     if outcome is not None:
-        log.write(json.dumps(outcome_record(statement, paths, root,
-                                           outcome)) + "\n")
-        log.flush()
+        log.write_record(outcome_record(statement, paths, root,
+                                        outcome, fingerprint))
 
     return logged
+
+
+HOLDER_ENV = "HNIC_CREDENTIAL_HOLDER"
+HOLDER_SOCKET_ENV = "HNIC_HOLDER_SOCKET"
+
+
+def default_holder_socket():
+    """Where the credential holder listens, unless told otherwise."""
+    return os.path.join(tempfile.gettempdir(), "hnic-holder.sock")
+
+
+def holder_socket_path(flag_value):
+    """Resolve the credential-holder socket path, or None when
+    the holder is not enabled.
+
+    The --credential-holder value wins, then the
+    HNIC_CREDENTIAL_HOLDER environment variable. A value of "1",
+    "true", or "yes" means enabled with the default socket path
+    (HNIC_HOLDER_SOCKET, else the temp dir); any other value is
+    the socket path itself.
+    """
+    value = flag_value
+    if value is None:
+        value = os.environ.get(HOLDER_ENV)
+    if value is None:
+        return None
+    if value.lower() in ("1", "true", "yes"):
+        return os.environ.get(HOLDER_SOCKET_ENV) \
+            or default_holder_socket()
+    return value
+
+
+def scrub_dropbox_token():
+    """Remove the Dropbox token from this process's environment.
+
+    Called when the credential holder is in use: the holder holds
+    the token, so this process must not keep a copy around where
+    it could leak into a log, a dump, or a child process.
+    """
+    os.environ.pop(dropbox_adapter.TOKEN_ENV, None)
+
+
+def holder_call(socket_path, request):
+    """One JSON request to the credential holder, one answer.
+
+    Opens a fresh connection, sends one JSON line, reads one JSON
+    line back. Raises OSError when the holder cannot be reached
+    or answers something unreadable. The token never appears in
+    either direction: the request carries a folder, the answer
+    carries file paths.
+    """
+    payload = (json.dumps(request) + "\n").encode("utf-8")
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(30)
+        sock.connect(socket_path)
+        sock.sendall(payload)
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        sock.close()
+    except OSError as error:
+        raise OSError(f"credential holder unreachable: {error}")
+    try:
+        answer = json.loads(data.decode("utf-8"))
+    except ValueError:
+        raise OSError("credential holder gave an unreadable answer")
+    if not isinstance(answer, dict) or "ok" not in answer:
+        raise OSError("credential holder gave an unreadable answer")
+    return answer
+
+
+def holder_ping(socket_path):
+    """Check the holder answers. Raises OSError when it does not,
+    so a dead socket fails here with a clear message instead of
+    mid-run."""
+    answer = holder_call(socket_path, {"op": "ping"})
+    if not answer.get("ok"):
+        raise OSError(answer.get("error", "credential holder failed"))
+
+
+def holder_list_files(socket_path, folder):
+    """Ask the credential holder to list a Dropbox folder.
+
+    Returns the sorted file paths, or None when the folder does
+    not exist — the same answers the adapter's own list_files
+    gives. Any other failure becomes an OSError, so the runtime's
+    existing failure path handles it: the decision line already
+    said allowed, and the outcome line says failed.
+    """
+    answer = holder_call(socket_path,
+                         {"op": "list", "folder": folder})
+    if not answer.get("ok"):
+        raise OSError(answer.get("error", "credential holder failed"))
+    return answer.get("files")
 
 
 def default_approver():
@@ -1039,6 +1344,57 @@ def read_log_line(record):
     return None
 
 
+def verify_log_records(lines):
+    """Replay raw audit lines and check the hash chain.
+
+    Returns (ok, message, broken_line): ok is True when every
+    chained entry links to the one before it and its hash matches
+    its fields; broken_line is the 1-based line number of the
+    first entry that fails, or None. A line that is not a chained
+    entry — a log from before the chain, or a line that is not
+    JSON — fails at that line. Blank lines are skipped, not
+    entries. The fingerprint is not re-checked: a file may
+    legitimately change after the action, so a later mismatch
+    proves nothing.
+    """
+    prev = AuditLog.GENESIS
+    entries = 0
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            return False, (f"line {number} is not a readable "
+                           f"audit line"), number
+        if not isinstance(record, dict) or "hash" not in record \
+                or "prev_hash" not in record:
+            return False, (f"line {number} is not a chained "
+                           f"audit entry"), number
+        if record["prev_hash"] != prev:
+            return False, (f"line {number} does not link to the "
+                           f"previous entry"), number
+        if record["hash"] != chain_hash(prev, record):
+            return False, (f"line {number} does not match its "
+                           f"hash"), number
+        prev = record["hash"]
+        entries += 1
+    return True, (f"chain intact: {entries} entries, "
+                  f"no broken links"), None
+
+
+def verify_log_file(path):
+    """Verify an audit log file's chain.
+
+    Returns (ok, message, broken_line), the same as
+    verify_log_records. Raises OSError when the file cannot be
+    read.
+    """
+    with open(path) as f:
+        lines = f.read().splitlines()
+    return verify_log_records(lines)
+
+
 def read_log_file(path):
     """Print an audit log in plain words, one sentence per line.
 
@@ -1077,6 +1433,10 @@ def main():
     parser.add_argument("--read-log", default=None, metavar="LOG",
                         help="read an audit log and print it in plain "
                              "words; takes only the log path")
+    parser.add_argument("--verify-log", default=None, metavar="LOG",
+                        help="replay an audit log's hash chain and say "
+                             "where it breaks, or confirm it is intact; "
+                             "takes only the log path")
     parser.add_argument("--policy", default=None,
                         help="policy file, written in HNIC")
     parser.add_argument("--script", default=None,
@@ -1096,19 +1456,35 @@ def main():
                              "without it the run is dry and changes "
                              "nothing")
     parser.add_argument("--backend", default="local",
-                        choices=["local", "dropbox"],
+                        choices=["local", "dropbox", "mcp"],
                         help="where the files live: the local disk "
-                             "(default) or Dropbox (SEARCH only, "
-                             "read-only)")
+                             "(default), Dropbox (SEARCH only, "
+                             "read-only), or an MCP server (SEARCH "
+                             "and READ only, read-only)")
     parser.add_argument("--dropbox-root", default=None,
                         help="Dropbox folder the statements act on, "
                              "when --backend is dropbox "
                              "(e.g. /HNIC Test)")
+    parser.add_argument("--credential-holder", default=None,
+                        nargs="?", const="1", metavar="SOCKET",
+                        help="route Dropbox calls through the "
+                             "credential holder instead of holding "
+                             "the token here: give the holder's "
+                             "socket path, or use it bare for the "
+                             "default socket (or set "
+                             "HNIC_CREDENTIAL_HOLDER)")
     args = parser.parse_args()
 
     if args.read_log is not None:
         read_log_file(args.read_log)
         return
+    if args.verify_log is not None:
+        try:
+            ok, message, _ = verify_log_file(args.verify_log)
+        except OSError as error:
+            die(f"cannot read log file: {error}")
+        print(message)
+        sys.exit(0 if ok else 1)
     if not args.policy or not args.script:
         parser.error("--policy and --script are required "
                      "unless --read-log is given")
@@ -1116,12 +1492,40 @@ def main():
         if not args.dropbox_root:
             parser.error("--dropbox-root is required when "
                          "--backend is dropbox")
-        client, error = dropbox_adapter.build_client()
+        holder = holder_socket_path(args.credential_holder)
+        if holder is not None:
+            # The holder holds the token; this process never takes
+            # it. Scrub it from the environment first, so even a
+            # token exported in the shell cannot leak through here.
+            scrub_dropbox_token()
+            try:
+                holder_ping(holder)
+            except OSError as error:
+                die(str(error))
+            backend = SimpleNamespace(name="dropbox", client=None,
+                                      holder=holder)
+        else:
+            client, error = dropbox_adapter.build_client()
+            if error is not None:
+                die(error)
+            backend = SimpleNamespace(name="dropbox", client=client,
+                                      holder=None)
+        root = args.dropbox_root.rstrip("/") or "/"
+    elif args.backend == "mcp":
+        if holder_socket_path(args.credential_holder) is not None:
+            parser.error("--credential-holder only serves Dropbox; "
+                         "it has no token to hold for --backend "
+                         "mcp")
+        client, error = mcp_adapter.build_client()
         if error is not None:
             die(error)
-        backend = SimpleNamespace(name="dropbox", client=client)
-        root = args.dropbox_root.rstrip("/") or "/"
+        backend = SimpleNamespace(name="mcp", client=client)
+        root = "/"
     else:
+        if holder_socket_path(args.credential_holder) is not None:
+            parser.error("--credential-holder only serves Dropbox; "
+                         "it has no token to hold for --backend "
+                         f"{args.backend}")
         if not args.root:
             parser.error("--root is required unless --read-log "
                          "is given")
@@ -1143,7 +1547,18 @@ def main():
     print(f"Policy: {args.policy} ({len(rules)} rules)")
     print(f"Script: {args.script} ({len(statements)} statements)")
     if args.backend == "dropbox":
-        print(f"Folder: {root} (Dropbox — SEARCH only, read-only)")
+        if getattr(backend, "holder", None):
+            print(f"Folder: {root} (Dropbox — SEARCH only, read-only, "
+                  f"token held by the credential holder)")
+        else:
+            print(f"Folder: {root} (Dropbox — SEARCH only, read-only)")
+    elif args.backend == "mcp":
+        # The host only, never the full URL: a URL can carry
+        # credentials, and the run header must not print them.
+        host = urlparse(backend.client.url).hostname \
+            or backend.client.url
+        print(f"Server: {host} "
+              f"(MCP — SEARCH and READ only, read-only)")
     else:
         print(f"Folder: {args.root}")
     if args.execute:
@@ -1154,7 +1569,7 @@ def main():
     print(f"Approver: {approver}")
     print()
 
-    with open(args.audit, "a") as log:
+    with AuditLog.open(args.audit) as log:
         for statement in statements:
             run_one(statement, rules, root, log, args.execute,
                     args.auto_approve, approver, backend)

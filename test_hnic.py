@@ -10,12 +10,14 @@ Each test builds a fresh folder with a clients/ folder, a finance/
 folder, and a shared/ folder, then runs statements through the same
 run_one() the real runtime uses, with the output captured.
 """
+import http.server
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from types import SimpleNamespace
@@ -24,6 +26,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dropbox_adapter
 import hnic
+import mcp_adapter
 
 HNIC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                     "hnic.py")
@@ -56,6 +59,10 @@ class ToyTestCase(unittest.TestCase):
         write(os.path.join(self.root, "finance", "salaries.csv"),
               "secret salary\n")
         self.log = io.StringIO()
+        # The audit trail under test: one chain per test, seeded
+        # from GENESIS, written through to the StringIO the
+        # log_records() helper reads back.
+        self.audit = hnic.AuditLog(self.log)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -97,7 +104,7 @@ class ToyTestCase(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             decision = hnic.run_one(statements[0], rules, self.root,
-                                    self.log, execute, auto_approve,
+                                    self.audit, execute, auto_approve,
                                     approver)
         return decision, out.getvalue()
 
@@ -113,7 +120,7 @@ class ToyTestCase(unittest.TestCase):
         with redirect_stdout(out):
             for statement in statements:
                 decisions.append(hnic.run_one(
-                    statement, rules, self.root, self.log, execute,
+                    statement, rules, self.root, self.audit, execute,
                     auto_approve, approver))
         return decisions, out.getvalue()
 
@@ -813,10 +820,14 @@ class ToyTestCase(unittest.TestCase):
         self.assertEqual(record["path"], "/clients/" + name)
         self.assertEqual(record["decision"], "allowed")
         self.assertEqual(record["approver"], "-")
-        # No extra fields: the forged text added nothing.
+        # No extra fields: the forged text added nothing. The
+        # chain fields and the fingerprint are part of the record
+        # now — a READ of a file that exists carries all three —
+        # and the forged text is string content inside them too.
         self.assertEqual(set(record),
                          {"timestamp", "statement", "verb", "path",
-                          "decision", "approver"})
+                          "decision", "approver", "prev_hash", "hash",
+                          "fingerprint"})
         self.assertEqual(record["statement"], line)
         # The outcome line says the read happened, and carries the
         # same path — the forged text is string content there too.
@@ -889,6 +900,7 @@ class DropboxAdapterTestCase(unittest.TestCase):
     def setUp(self):
         self.root = "/HNIC Test"
         self.log = io.StringIO()
+        self.audit = hnic.AuditLog(self.log)
 
     def backend(self, client):
         return SimpleNamespace(name="dropbox", client=client)
@@ -908,7 +920,7 @@ class DropboxAdapterTestCase(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             decision = hnic.run_one(statements[0], rules, self.root,
-                                    self.log, execute, False, "tester",
+                                    self.audit, execute, False, "tester",
                                     backend)
         return decision, out.getvalue()
 
@@ -1176,6 +1188,656 @@ class DropboxAdapterTestCase(unittest.TestCase):
         self.assertIsNone(error)
         self.assertIs(client, sentinel)
         fake_dropbox.Dropbox.assert_called_once_with("test-token")
+
+
+class AuditChainTestCase(unittest.TestCase):
+    """The hash-chained audit log: each entry links to the one
+    before it, a file it touches is fingerprinted, and
+    --verify-log replays the chain."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(
+            os.path.join(self.tmp.name, "root"))
+        os.makedirs(os.path.join(self.root, "clients"))
+        write(os.path.join(self.root, "clients", "contract.txt"),
+              "contract\n")
+        self.policy = os.path.join(self.tmp.name, "policy.hnic")
+        write(self.policy, "ALLOW READ IN /clients\n"
+                           "ALLOW SEARCH IN /clients\n")
+        self.script = os.path.join(self.tmp.name, "script.hnic")
+        write(self.script, "READ /clients/contract.txt\n"
+                           "SEARCH files IN /clients\n")
+        self.audit = os.path.join(self.tmp.name, "audit.log")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *extra):
+        return subprocess.run(
+            [sys.executable, HNIC, "--policy", self.policy,
+             "--script", self.script, "--root", self.root,
+             "--audit", self.audit, "--execute", *extra],
+            capture_output=True, text=True)
+
+    def audit_records(self):
+        with open(self.audit) as f:
+            lines = [line for line in f.read().splitlines()
+                     if line.strip()]
+        return [json.loads(line) for line in lines]
+
+    def test_chain_links_every_entry(self):
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = self.audit_records()
+        # Two statements, two lines each: decision, then outcome.
+        self.assertEqual(len(records), 4)
+        for record in records:
+            self.assertIn("prev_hash", record)
+            self.assertIn("hash", record)
+        self.assertEqual(records[0]["prev_hash"], hnic.GENESIS_HASH)
+        for earlier, later in zip(records, records[1:]):
+            self.assertEqual(later["prev_hash"], earlier["hash"])
+            self.assertEqual(
+                later["hash"],
+                hnic.chain_hash(later["prev_hash"], later))
+        self.assertEqual(records[0]["hash"],
+                         hnic.chain_hash(records[0]["prev_hash"],
+                                         records[0]))
+
+    def test_fingerprint_is_the_content_hash(self):
+        import hashlib
+        self.run_cli()
+        records = self.audit_records()
+        read_decision = records[0]
+        self.assertEqual(read_decision["verb"], "READ")
+        self.assertEqual(
+            read_decision["fingerprint"],
+            hashlib.sha256(b"contract\n").hexdigest())
+        # The outcome line for the same statement carries the
+        # same snapshot.
+        self.assertEqual(records[1]["fingerprint"],
+                         read_decision["fingerprint"])
+        # A SEARCH touches a folder, not a file: no fingerprint.
+        search_decision = records[2]
+        self.assertEqual(search_decision["verb"], "SEARCH")
+        self.assertNotIn("fingerprint", search_decision)
+
+    def test_verify_clean_log_says_intact(self):
+        self.run_cli()
+        result = subprocess.run(
+            [sys.executable, HNIC, "--verify-log", self.audit],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("chain intact: 4 entries", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_verify_tampered_log_fails_at_that_line(self):
+        self.run_cli()
+        with open(self.audit) as f:
+            lines = f.read().splitlines()
+        # Change the third line's decision after the fact: the
+        # hash no longer matches the entry.
+        record = json.loads(lines[2])
+        record["decision"] = "denied"
+        lines[2] = json.dumps(record)
+        with open(self.audit, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        result = subprocess.run(
+            [sys.executable, HNIC, "--verify-log", self.audit],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("line 3", result.stdout)
+        self.assertIn("does not match its hash", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_verify_legacy_log_fails_at_first_line(self):
+        write(self.audit,
+              '{"timestamp": "2026-11-29T09:32:04", "statement": '
+              '"READ /clients/contract.txt", "verb": "READ", '
+              '"decision": "allowed", "approver": "-"}\n')
+        result = subprocess.run(
+            [sys.executable, HNIC, "--verify-log", self.audit],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("line 1", result.stdout)
+        self.assertIn("not a chained audit entry", result.stdout)
+
+    def test_verify_missing_file_fails_cleanly(self):
+        result = subprocess.run(
+            [sys.executable, HNIC, "--verify-log",
+             os.path.join(self.tmp.name, "nope.log")],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("hnic: cannot read log file", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_chain_survives_append_across_runs(self):
+        # Two runs appending to the same file stay one chain: the
+        # second run seeds from the first run's last line.
+        self.assertEqual(self.run_cli().returncode, 0)
+        self.assertEqual(self.run_cli().returncode, 0)
+        result = subprocess.run(
+            [sys.executable, HNIC, "--verify-log", self.audit],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("chain intact: 8 entries", result.stdout)
+
+
+class CredentialHolderTestCase(unittest.TestCase):
+    """The credential holder: the token lives in its process, and
+    hnic.py never receives it."""
+
+    TOKEN = "holder-test-token"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        # A fake dropbox SDK, first on the holder's path, so the
+        # holder serves canned files without touching the network.
+        self.fake_dir = os.path.join(self.tmp.name, "fake-sdk")
+        os.makedirs(self.fake_dir)
+        write(os.path.join(self.fake_dir, "dropbox.py"),
+              '"""Fake dropbox SDK for the holder tests."""\n'
+              '\n'
+              '\n'
+              'class DropboxException(Exception):\n'
+              '    pass\n'
+              '\n'
+              '\n'
+              'class ApiError(DropboxException):\n'
+              '    pass\n'
+              '\n'
+              '\n'
+              'class AuthError(DropboxException):\n'
+              '    pass\n'
+              '\n'
+              '\n'
+              'class exceptions:\n'
+              '    DropboxException = DropboxException\n'
+              '    ApiError = ApiError\n'
+              '    AuthError = AuthError\n'
+              '\n'
+              '\n'
+              'class _Entry:\n'
+              '    def __init__(self, path_display):\n'
+              '        self.path_display = path_display\n'
+              '        self.size = 10\n'
+              '\n'
+              '\n'
+              'class _Result:\n'
+              '    def __init__(self, entries):\n'
+              '        self.entries = entries\n'
+              '        self.has_more = False\n'
+              '        self.cursor = None\n'
+              '\n'
+              '\n'
+              'class Dropbox:\n'
+              '    FILES = ["/HNIC Test/clients/contract.txt",\n'
+              '             "/HNIC Test/clients/contact.txt"]\n'
+              '\n'
+              '    def __init__(self, token):\n'
+              '        if not token:\n'
+              '            raise AuthError("no token")\n'
+              '        self.token = token\n'
+              '\n'
+              '    def files_list_folder(self, folder, recursive=True):\n'
+              '        if folder == "/HNIC Test/nope":\n'
+              '            raise ApiError("path/not_found/")\n'
+              '        prefix = folder.rstrip("/") + "/"\n'
+              '        entries = [_Entry(p) for p in self.FILES\n'
+              '                   if p.startswith(prefix)]\n'
+              '        return _Result(entries)\n'
+              '\n'
+              '    def files_list_folder_continue(self, cursor):\n'
+              '        return _Result([])\n')
+        self.socket = os.path.join(self.tmp.name, "holder.sock")
+        self.policy = os.path.join(self.tmp.name, "policy.hnic")
+        write(self.policy, "ALLOW SEARCH files IN /clients\n")
+        self.script = os.path.join(self.tmp.name, "script.hnic")
+        write(self.script, "SEARCH files IN /clients\n")
+        self.audit = os.path.join(self.tmp.name, "audit.log")
+        self.holder_log = open(os.path.join(self.tmp.name,
+                                            "holder.err"), "w")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = self.fake_dir
+        env["HNIC_DROPBOX_TOKEN"] = self.TOKEN
+        env.pop("HNIC_CREDENTIAL_HOLDER", None)
+        self.holder = subprocess.Popen(
+            [sys.executable,
+             os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "credential_holder.py"),
+             "--socket", self.socket],
+            env=env, stdout=subprocess.DEVNULL,
+            stderr=self.holder_log)
+        deadline = 5.0
+        import time
+        waited = 0.0
+        while waited < deadline:
+            if self.holder.poll() is not None:
+                break
+            if os.path.exists(self.socket):
+                break
+            time.sleep(0.05)
+            waited += 0.05
+        self.assertIsNone(self.holder.poll(),
+                          "holder did not start")
+        self.assertTrue(os.path.exists(self.socket),
+                        "holder socket never appeared")
+
+    def tearDown(self):
+        try:
+            if self.holder.poll() is None:
+                try:
+                    hnic.holder_call(self.socket,
+                                     {"op": "shutdown"})
+                except OSError:
+                    pass
+                try:
+                    self.holder.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.holder.terminate()
+                    self.holder.wait(timeout=5)
+        finally:
+            self.holder_log.close()
+            self.tmp.cleanup()
+
+    def hnic_env(self, with_token=False):
+        env = dict(os.environ)
+        env.pop("HNIC_DROPBOX_TOKEN", None)
+        env.pop("HNIC_CREDENTIAL_HOLDER", None)
+        if with_token:
+            env["HNIC_DROPBOX_TOKEN"] = self.TOKEN
+        return env
+
+    def test_holder_serves_a_search(self):
+        # hnic.py has no token in its environment at all, yet the
+        # SEARCH works: the call went through the holder, which
+        # holds the token. The token appears nowhere in what
+        # hnic.py prints or writes.
+        result = subprocess.run(
+            [sys.executable, HNIC, "--policy", self.policy,
+             "--script", self.script, "--backend", "dropbox",
+             "--dropbox-root", "/HNIC Test",
+             "--credential-holder", self.socket,
+             "--audit", self.audit, "--execute"],
+            capture_output=True, text=True, env=self.hnic_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/clients/contract.txt", result.stdout)
+        self.assertIn("/clients/contact.txt", result.stdout)
+        self.assertNotIn(self.TOKEN, result.stdout)
+        self.assertNotIn(self.TOKEN, result.stderr)
+        with open(self.audit) as f:
+            self.assertNotIn(self.TOKEN, f.read())
+        records = []
+        with open(self.audit) as f:
+            records = [json.loads(line) for line in
+                       f.read().splitlines() if line.strip()]
+        self.assertEqual(records[0]["decision"], "allowed")
+
+    def test_holder_token_is_scrubbed_from_hnic_env(self):
+        # With the holder in use, hnic.py removes the token from
+        # its own environment at startup, so even a token exported
+        # in the shell cannot leak through it.
+        with mock.patch.dict(os.environ,
+                             {"HNIC_DROPBOX_TOKEN": self.TOKEN}):
+            hnic.scrub_dropbox_token()
+            self.assertNotIn("HNIC_DROPBOX_TOKEN", os.environ)
+
+    def test_holder_env_var_enables(self):
+        # HNIC_CREDENTIAL_HOLDER set to the socket path enables
+        # the holder with no flag on the command line.
+        result = subprocess.run(
+            [sys.executable, HNIC, "--policy", self.policy,
+             "--script", self.script, "--backend", "dropbox",
+             "--dropbox-root", "/HNIC Test",
+             "--audit", self.audit, "--execute"],
+            capture_output=True, text=True,
+            env={**self.hnic_env(),
+                 "HNIC_CREDENTIAL_HOLDER": self.socket})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/clients/contract.txt", result.stdout)
+
+    def test_holder_missing_gives_clear_error(self):
+        # No holder listening: a clear one-line error, not a
+        # traceback, and nothing runs.
+        missing = os.path.join(self.tmp.name, "no-such.sock")
+        result = subprocess.run(
+            [sys.executable, HNIC, "--policy", self.policy,
+             "--script", self.script, "--backend", "dropbox",
+             "--dropbox-root", "/HNIC Test",
+             "--credential-holder", missing,
+             "--audit", self.audit, "--execute"],
+            capture_output=True, text=True, env=self.hnic_env())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("hnic: credential holder unreachable",
+                      result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_holder_exits_cleanly(self):
+        answer = hnic.holder_call(self.socket, {"op": "shutdown"})
+        self.assertTrue(answer.get("ok"))
+        self.holder.wait(timeout=5)
+        self.assertEqual(self.holder.returncode, 0)
+        self.assertFalse(os.path.exists(self.socket))
+
+    def test_holder_ping(self):
+        answer = hnic.holder_call(self.socket, {"op": "ping"})
+        self.assertEqual(answer,
+                         {"ok": True, "service": "credential-holder"})
+
+    def test_holder_socket_path_resolution(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(hnic.holder_socket_path(None))
+            self.assertEqual(
+                hnic.holder_socket_path("1"),
+                hnic.default_holder_socket())
+            self.assertEqual(
+                hnic.holder_socket_path("/tmp/x.sock"),
+                "/tmp/x.sock")
+        with mock.patch.dict(os.environ,
+                             {"HNIC_CREDENTIAL_HOLDER":
+                              "/tmp/y.sock"}, clear=True):
+            self.assertEqual(hnic.holder_socket_path(None),
+                             "/tmp/y.sock")
+        with mock.patch.dict(os.environ,
+                             {"HNIC_HOLDER_SOCKET": "/tmp/z.sock",
+                              "HNIC_CREDENTIAL_HOLDER": "1"},
+                             clear=True):
+            self.assertEqual(hnic.holder_socket_path(None),
+                             "/tmp/z.sock")
+
+    def test_holder_flag_with_local_backend_errors(self):
+        # The holder only serves Dropbox: with a local backend
+        # there is no token to hold, and the flag is refused
+        # instead of silently ignored.
+        result = subprocess.run(
+            [sys.executable, HNIC, "--policy", self.policy,
+             "--script", self.script, "--root",
+             os.path.join(self.tmp.name, "root"),
+             "--credential-holder", self.socket,
+             "--audit", self.audit],
+            capture_output=True, text=True, env=self.hnic_env())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only serves Dropbox", result.stderr)
+
+
+class MCPTestCase(unittest.TestCase):
+    """The MCP adapter, against a fake server in this process.
+
+    The fake serves a fixed tool list and fixed results, so the
+    suite runs offline and never touches a live server — Google's
+    included. The token is fake; the point is that it never shows
+    up in what hnic.py prints or writes.
+    """
+
+    TOKEN = "mcp-test-token"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.server = FakeMCPServer(("127.0.0.1", 0))
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = (f"http://127.0.0.1:"
+                    f"{self.server.server_address[1]}/mcp")
+        self.policy = os.path.join(self.tmp.name, "policy.hnic")
+        self.script = os.path.join(self.tmp.name, "script.hnic")
+        self.audit = os.path.join(self.tmp.name, "audit.log")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def env(self, **extra):
+        env = dict(os.environ)
+        env["HNIC_MCP_URL"] = self.url
+        env["HNIC_MCP_AUTH"] = self.TOKEN
+        env.pop("HNIC_CREDENTIAL_HOLDER", None)
+        env.update(extra)
+        return env
+
+    def run_hnic(self, policy, script, env=None):
+        write(self.policy, policy)
+        write(self.script, script)
+        return subprocess.run(
+            [sys.executable, HNIC, "--policy", self.policy,
+             "--script", self.script, "--backend", "mcp",
+             "--audit", self.audit, "--execute"],
+            capture_output=True, text=True,
+            env=env if env is not None else self.env())
+
+    def test_mcp_search_allowed_lists_files(self):
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /clients\n",
+            "SEARCH files IN /clients\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/clients/contract.txt", result.stdout)
+        self.assertIn("/clients/contact.txt", result.stdout)
+        self.assertNotIn(self.TOKEN, result.stdout)
+        self.assertNotIn(self.TOKEN, result.stderr)
+        with open(self.audit) as f:
+            self.assertNotIn(self.TOKEN, f.read())
+        self.assertEqual(
+            self.server.tool_calls,
+            [("search_files", {"path": "/clients"})])
+
+    def test_mcp_read_returns_content(self):
+        result = self.run_hnic(
+            "ALLOW READ /clients/contract.txt\n",
+            "READ /clients/contract.txt\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("contract", result.stdout)
+        self.assertEqual(
+            self.server.tool_calls,
+            [("read_file", {"path": "/clients/contract.txt"})])
+
+    def test_mcp_denied_search_never_reaches_server(self):
+        # The policy says no. The server only ever saw the
+        # handshake (initialize, tools/list): no tools/call at
+        # all, so the denied search never left this process.
+        result = self.run_hnic(
+            "DENY SEARCH files IN /clients\n",
+            "SEARCH files IN /clients\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DENIED", result.stdout)
+        self.assertEqual(self.server.tool_calls, [])
+
+    def test_mcp_non_search_read_refused(self):
+        # SHARE is not adapted to MCP: refused before any call,
+        # and the server saw no tools/call.
+        result = self.run_hnic(
+            "ALLOW SHARE /clients/contract.txt WITH Mara\n",
+            "SHARE /clients/contract.txt WITH Mara\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("not adapted to MCP yet", result.stdout)
+        self.assertEqual(self.server.tool_calls, [])
+
+    def test_mcp_missing_folder_reports_not_found(self):
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /nope\n",
+            "SEARCH files IN /nope\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Folder /nope not found.", result.stdout)
+        self.assertIn("folder not found", result.stdout)
+
+    def test_mcp_missing_file_reports_not_found(self):
+        result = self.run_hnic(
+            "ALLOW READ /clients/missing.txt\n",
+            "READ /clients/missing.txt\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Failed: file not found", result.stdout)
+
+    def test_mcp_build_client_without_url(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            client, error = mcp_adapter.build_client()
+            self.assertIsNone(client)
+            self.assertIn("HNIC_MCP_URL", error)
+
+    def test_mcp_missing_url_dies_cleanly(self):
+        env = self.env()
+        env.pop("HNIC_MCP_URL")
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /clients\n",
+            "SEARCH files IN /clients\n", env=env)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("hnic: set HNIC_MCP_URL", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_mcp_unreachable_server_dies_cleanly(self):
+        env = self.env(HNIC_MCP_URL="http://127.0.0.1:1/mcp")
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /clients\n",
+            "SEARCH files IN /clients\n", env=env)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot reach MCP server", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_mcp_missing_tool_errors(self):
+        self.server.tools = ["search_files"]
+        with mock.patch.dict(os.environ,
+                             {"HNIC_MCP_URL": self.url}):
+            client, error = mcp_adapter.build_client()
+            self.assertIsNone(client)
+            self.assertIn("read_file", error)
+
+    def test_mcp_server_error_becomes_oserror(self):
+        with mock.patch.dict(os.environ,
+                             {"HNIC_MCP_URL": self.url}):
+            client, error = mcp_adapter.build_client()
+            self.assertIsNone(error)
+            with self.assertRaises(OSError) as caught:
+                mcp_adapter._rpc(client, "bogus/method", {})
+            self.assertIn("unknown method", str(caught.exception))
+
+    def test_mcp_sse_response_parsed(self):
+        # The same search, but the server answers as a stream of
+        # server-sent events instead of plain JSON.
+        self.server.sse = True
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /clients\n",
+            "SEARCH files IN /clients\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/clients/contract.txt", result.stdout)
+
+    def test_decode_sse_response(self):
+        body = (b"event: message\n"
+                b"data: {\"jsonrpc\": \"2.0\", \"id\": 1, "
+                b"\"result\": {\"ok\": true}}\n\n")
+        answer = mcp_adapter._decode_response(
+            body, "text/event-stream")
+        self.assertEqual(answer["result"], {"ok": True})
+
+    def test_resolve_mcp_path(self):
+        self.assertEqual(mcp_adapter.resolve_mcp_path(
+            "/", "/clients/contract.txt"),
+            "/clients/contract.txt")
+        self.assertEqual(mcp_adapter.resolve_mcp_path(
+            "/", "/clients/../clients/x.txt"), "/clients/x.txt")
+        self.assertIsNone(mcp_adapter.resolve_mcp_path(
+            "/", "/../clients"))
+
+
+class FakeMCPServer(http.server.ThreadingHTTPServer):
+    """A stub MCP server: a fixed tool list, fixed files, and a
+    log of every tools/call it received, so a test can prove a
+    denied action never reached it."""
+
+    FILES = {"/clients/contract.txt": "contract\n",
+             "/clients/contact.txt": "contact\n"}
+
+    def __init__(self, address, tools=None):
+        super().__init__(address, FakeMCPHandler)
+        self.tools = tools if tools is not None \
+            else ["search_files", "read_file"]
+        self.tool_calls = []
+        self.sse = False
+
+    def handle(self, request):
+        call_id = request.get("id")
+        method = request.get("method")
+        params = request.get("params", {})
+        if method == "initialize":
+            return self._result(call_id, {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "serverInfo": {"name": "fake", "version": "0.1"}})
+        if method == "tools/list":
+            return self._result(call_id, {
+                "tools": [{"name": name} for name in self.tools]})
+        if method == "tools/call":
+            name = params.get("name")
+            arguments = params.get("arguments", {})
+            self.tool_calls.append((name, arguments))
+            if name == "search_files":
+                folder = arguments.get("path", "/")
+                if folder == "/nope":
+                    return self._error(call_id, -32002,
+                                       "not_found: no such folder")
+                prefix = folder.rstrip("/") + "/"
+                files = sorted(path for path in self.FILES
+                               if path.startswith(prefix))
+                return self._result(call_id, {
+                    "content": [{"type": "text",
+                                 "text": json.dumps(files)}]})
+            if name == "read_file":
+                path = arguments.get("path", "")
+                if path not in self.FILES:
+                    return self._error(call_id, -32002,
+                                       "not_found: no such file")
+                return self._result(call_id, {
+                    "content": [{"type": "text",
+                                 "text": self.FILES[path]}]})
+            return self._error(call_id, -32601,
+                               f"unknown tool: {name}")
+        return self._error(call_id, -32601,
+                           f"unknown method: {method}")
+
+    @staticmethod
+    def _result(call_id, result):
+        return {"jsonrpc": "2.0", "id": call_id, "result": result}
+
+    @staticmethod
+    def _error(call_id, code, message):
+        return {"jsonrpc": "2.0", "id": call_id,
+                "error": {"code": code, "message": message}}
+
+
+class FakeMCPHandler(http.server.BaseHTTPRequestHandler):
+    """One JSON-RPC request per POST; a notification (no id)
+    gets a bare 202 and no answer."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        try:
+            request = json.loads(body.decode("utf-8"))
+        except ValueError:
+            self.send_response(400)
+            self.end_headers()
+            return
+        if "id" not in request:
+            self.send_response(202)
+            self.end_headers()
+            return
+        answer = self.server.handle(request)
+        payload = json.dumps(answer).encode("utf-8")
+        if self.server.sse and request.get("method") == "tools/call":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length",
+                             str(len(payload) + 8))
+            self.end_headers()
+            self.wfile.write(b"data: " + payload + b"\n\n")
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
 
 if __name__ == "__main__":
