@@ -27,15 +27,18 @@ in this module prints the URL's credentials or the token, logs
 them, or writes them anywhere. The standard library is all it
 needs: urllib for HTTP, no extra dependency.
 
-Two honest limits, stated here. First, live use against Google's
-Workspace MCP servers needs an agentic OAuth client flagged for
-AI-powered agents, and Google's tools are Gmail- and Drive-shaped
-(search_threads, get_thread, and the like), not the search_files /
-read_file shape this adapter calls — so reaching Workspace data
-through this adapter needs a mapping layer that is not built yet.
-Live verification against Google's servers is pending a token from
-Jafar: this adapter has never been run against a Google server, and
-no live Google connection is attempted anywhere in the tests.
+Two honest limits, stated here. First, Google's Workspace
+MCP servers speak their own tool shapes — Gmail's
+search_threads and get_thread, Drive's search_files and
+read_file_content — so reaching Workspace data through this
+adapter needs the mapping in google_mcp_mapping.py: set
+HNIC_MCP_PROFILE=google-drive or google-gmail, and the
+adapter calls Google's tools with Google's arguments. Live
+use also needs an agentic OAuth client flagged for
+AI-powered agents. Live verification against Google's servers
+is pending a token from Jafar: this adapter has never been
+run against a Google server, and no live Google connection
+is attempted anywhere in the tests.
 Second, the adapter holds no token of its own: the bearer token
 comes from the environment of the process that runs the toy, the
 way the Dropbox token does. Serving it from the credential holder
@@ -50,6 +53,7 @@ URL_ENV = "HNIC_MCP_URL"
 AUTH_ENV = "HNIC_MCP_AUTH"
 SEARCH_TOOL_ENV = "HNIC_MCP_SEARCH_TOOL"
 READ_TOOL_ENV = "HNIC_MCP_READ_TOOL"
+PROFILE_ENV = "HNIC_MCP_PROFILE"
 
 DEFAULT_SEARCH_TOOL = "search_files"
 DEFAULT_READ_TOOL = "read_file"
@@ -84,12 +88,14 @@ class MCPClient:
     offers. The auth token is held here in memory only, for the
     lifetime of the run, and never written anywhere."""
 
-    def __init__(self, url, auth, search_tool, read_tool, tools):
+    def __init__(self, url, auth, search_tool, read_tool, tools,
+                 profile=None):
         self.url = url
         self.auth = auth
         self.search_tool = search_tool
         self.read_tool = read_tool
         self.tools = tools
+        self.profile = profile
         self.session_id = None
         self._next_id = 1
 
@@ -231,7 +237,14 @@ def list_files(client, folder):
     folder does not exist, so the caller can say so the way the
     local SEARCH does. Any other failure becomes an OSError, so
     the runtime's existing failure path handles it.
+
+    When the client carries a Google profile (see
+    google_mcp_mapping.py), the search is the profile's: it
+    translates the folder into Google's tool calls, and the
+    generic path below is not used.
     """
+    if getattr(client, "profile", None) is not None:
+        return client.profile.search(client, folder)
     try:
         result = _rpc(client, "tools/call",
                       {"name": client.search_tool,
@@ -260,7 +273,14 @@ def read_file(client, path):
     "file not found", so the runtime logs a failed outcome the
     way the local READ does; any other failure becomes an OSError
     carrying the server's message.
+
+    When the client carries a Google profile (see
+    google_mcp_mapping.py), the read is the profile's: it
+    translates the path into Google's tool calls, and the
+    generic path below is not used.
     """
+    if getattr(client, "profile", None) is not None:
+        return client.profile.read(client, path)
     try:
         result = _rpc(client, "tools/call",
                       {"name": client.read_tool,
@@ -291,15 +311,38 @@ def build_client():
     does not offer the tools this adapter calls, with error saying
     what to do. The URL and auth come from the environment only;
     neither is printed or logged.
+
+    HNIC_MCP_PROFILE picks a Google profile from
+    google_mcp_mapping.py (google-drive, google-gmail, or the
+    google alias for Drive): the profile supplies the server
+    URL and the tool names when the matching variables are not
+    set. Without a profile, the generic defaults apply and the
+    URL is required.
     """
+    profile = None
+    profile_name = os.environ.get(PROFILE_ENV)
+    if profile_name:
+        import google_mcp_mapping
+        profile = google_mcp_mapping.PROFILES.get(profile_name)
+        if profile is None:
+            known = ", ".join(
+                sorted(google_mcp_mapping.PROFILES))
+            return None, (f"unknown MCP profile {profile_name!r}: "
+                          f"known profiles are {known}")
     url = os.environ.get(URL_ENV)
+    if not url and profile is not None:
+        url = profile.default_url
     if not url:
         return None, (f"set {URL_ENV} to an MCP server URL")
     auth = os.environ.get(AUTH_ENV)
     search_tool = os.environ.get(SEARCH_TOOL_ENV) \
-        or DEFAULT_SEARCH_TOOL
-    read_tool = os.environ.get(READ_TOOL_ENV) or DEFAULT_READ_TOOL
-    client = MCPClient(url, auth, search_tool, read_tool, set())
+        or (profile.search_tool if profile is not None
+            else DEFAULT_SEARCH_TOOL)
+    read_tool = os.environ.get(READ_TOOL_ENV) \
+        or (profile.read_tool if profile is not None
+            else DEFAULT_READ_TOOL)
+    client = MCPClient(url, auth, search_tool, read_tool, set(),
+                       profile)
     try:
         _rpc(client, "initialize",
              {"protocolVersion": PROTOCOL_VERSION,

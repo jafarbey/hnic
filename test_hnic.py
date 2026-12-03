@@ -14,6 +14,7 @@ import http.server
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dropbox_adapter
+import google_mcp_mapping
 import hnic
 import mcp_adapter
 
@@ -1738,6 +1740,253 @@ class MCPTestCase(unittest.TestCase):
             "/", "/../clients"))
 
 
+class GoogleMCPTestCase(unittest.TestCase):
+    """The Google mapping, against fake Google-shaped servers
+    in this process.
+
+    Two fakes: a Drive server (search_files, read_file_content)
+    and a Gmail server (search_threads, get_thread), each with
+    a fixed tool list, fixed results, and the same call log as
+    the generic fake — so a test can prove a denied action
+    never reached the server. The suite runs offline and never
+    touches Google's servers. The token is fake; the point is
+    that it never shows up in what hnic.py prints or writes.
+    """
+
+    TOKEN = "google-test-token"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.drive = FakeGoogleDriveServer(("127.0.0.1", 0))
+        self.drive_thread = threading.Thread(
+            target=self.drive.serve_forever, daemon=True)
+        self.drive_thread.start()
+        self.drive_url = (f"http://127.0.0.1:"
+                          f"{self.drive.server_address[1]}/mcp")
+        self.gmail = FakeGoogleGmailServer(("127.0.0.1", 0))
+        self.gmail_thread = threading.Thread(
+            target=self.gmail.serve_forever, daemon=True)
+        self.gmail_thread.start()
+        self.gmail_url = (f"http://127.0.0.1:"
+                          f"{self.gmail.server_address[1]}/mcp")
+        self.policy = os.path.join(self.tmp.name, "policy.hnic")
+        self.script = os.path.join(self.tmp.name, "script.hnic")
+        self.audit = os.path.join(self.tmp.name, "audit.log")
+
+    def tearDown(self):
+        self.drive.shutdown()
+        self.drive.server_close()
+        self.gmail.shutdown()
+        self.gmail.server_close()
+        self.tmp.cleanup()
+
+    def env(self, profile, url, **extra):
+        env = dict(os.environ)
+        env["HNIC_MCP_URL"] = url
+        env["HNIC_MCP_AUTH"] = self.TOKEN
+        env["HNIC_MCP_PROFILE"] = profile
+        env.pop("HNIC_CREDENTIAL_HOLDER", None)
+        env.update(extra)
+        return env
+
+    def run_hnic(self, policy, script, env):
+        write(self.policy, policy)
+        write(self.script, script)
+        return subprocess.run(
+            [sys.executable, HNIC, "--policy", self.policy,
+             "--script", self.script, "--backend", "mcp",
+             "--audit", self.audit, "--execute"],
+            capture_output=True, text=True, env=env)
+
+    def test_google_drive_search_lists_files(self):
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /clients\n",
+            "SEARCH files IN /clients\n",
+            self.env("google-drive", self.drive_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/clients/contract-bartow.txt", result.stdout)
+        self.assertIn("/clients/bartow-contact.txt", result.stdout)
+        self.assertNotIn(self.TOKEN, result.stdout)
+        self.assertNotIn(self.TOKEN, result.stderr)
+        with open(self.audit) as f:
+            self.assertNotIn(self.TOKEN, f.read())
+        # The folder is resolved by title first, then walked one
+        # search_files call per folder, down into /clients/2026.
+        self.assertEqual(
+            self.drive.tool_calls,
+            [("search_files",
+              {"query": "title = 'clients' and mimeType = "
+                        "'application/vnd.google-apps.folder' and "
+                        "parentId = 'root'"}),
+             ("search_files", {"query": "parentId = 'fld-clients'"}),
+             ("search_files", {"query": "parentId = 'fld-2026'"})])
+
+    def test_google_drive_search_hides_deny_closed_child(self):
+        # The walk descends into /clients/2026 and lists old.txt,
+        # but the policy closes that folder, so the name never
+        # prints — the server saw the search, the user never
+        # sees the name.
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /clients\n"
+            "DENY SEARCH files IN /clients/2026\n",
+            "SEARCH files IN /clients\n",
+            self.env("google-drive", self.drive_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/clients/contract-bartow.txt", result.stdout)
+        self.assertNotIn("/clients/2026/old.txt", result.stdout)
+
+    def test_google_drive_read_returns_content(self):
+        result = self.run_hnic(
+            "ALLOW READ /clients/contract-bartow.txt\n",
+            "READ /clients/contract-bartow.txt\n",
+            self.env("google-drive", self.drive_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("contract", result.stdout)
+        self.assertIn(("read_file_content",
+                       {"fileId": "file-contract"}),
+                      self.drive.tool_calls)
+
+    def test_google_drive_denied_search_never_reaches_server(self):
+        result = self.run_hnic(
+            "DENY SEARCH files IN /clients\n",
+            "SEARCH files IN /clients\n",
+            self.env("google-drive", self.drive_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DENIED", result.stdout)
+        self.assertEqual(self.drive.tool_calls, [])
+
+    def test_google_drive_missing_folder_reports_not_found(self):
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /nope\n",
+            "SEARCH files IN /nope\n",
+            self.env("google-drive", self.drive_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Folder /nope not found.", result.stdout)
+        self.assertIn("folder not found", result.stdout)
+
+    def test_google_drive_missing_file_reports_not_found(self):
+        result = self.run_hnic(
+            "ALLOW READ /clients/missing.txt\n",
+            "READ /clients/missing.txt\n",
+            self.env("google-drive", self.drive_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Failed: file not found", result.stdout)
+
+    def test_google_profile_alias_means_drive(self):
+        # HNIC_MCP_PROFILE=google is the Drive profile: the
+        # bare name means the file-shaped product.
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /clients\n",
+            "SEARCH files IN /clients\n",
+            self.env("google", self.drive_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/clients/contract-bartow.txt", result.stdout)
+
+    def test_google_drive_missing_tool_errors(self):
+        self.drive.tools = ["search_files"]
+        with mock.patch.dict(os.environ,
+                             {"HNIC_MCP_URL": self.drive_url,
+                              "HNIC_MCP_PROFILE": "google-drive"}):
+            client, error = mcp_adapter.build_client()
+            self.assertIsNone(client)
+            self.assertIn("read_file_content", error)
+
+    def test_google_gmail_search_lists_threads(self):
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /\n",
+            "SEARCH files IN /\n",
+            self.env("google-gmail", self.gmail_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/t1", result.stdout)
+        self.assertIn("/t2", result.stdout)
+        self.assertEqual(
+            self.gmail.tool_calls,
+            [("search_threads",
+              {"view": "THREAD_VIEW_IDS_ONLY"})])
+
+    def test_google_gmail_search_with_query(self):
+        # The path after the slash is the Gmail query, in
+        # Gmail search syntax.
+        result = self.run_hnic(
+            "ALLOW SEARCH files IN /subject:Board\n",
+            "SEARCH files IN /subject:Board\n",
+            self.env("google-gmail", self.gmail_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/t1", result.stdout)
+        self.assertNotIn("/t2", result.stdout)
+        self.assertEqual(
+            self.gmail.tool_calls,
+            [("search_threads",
+              {"query": "subject:Board",
+               "view": "THREAD_VIEW_IDS_ONLY"})])
+
+    def test_google_gmail_read_returns_thread(self):
+        result = self.run_hnic(
+            "ALLOW READ /t1\n",
+            "READ /t1\n",
+            self.env("google-gmail", self.gmail_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("board prep", result.stdout)
+        self.assertIn("From: amy@example.com", result.stdout)
+        self.assertNotIn(self.TOKEN, result.stdout)
+        self.assertEqual(
+            self.gmail.tool_calls,
+            [("get_thread",
+              {"threadId": "t1", "messageFormat": "PLAIN_TEXT"})])
+
+    def test_google_gmail_denied_search_never_reaches_server(self):
+        result = self.run_hnic(
+            "DENY SEARCH files IN /\n",
+            "SEARCH files IN /\n",
+            self.env("google-gmail", self.gmail_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DENIED", result.stdout)
+        self.assertEqual(self.gmail.tool_calls, [])
+
+    def test_google_gmail_missing_thread_reports_not_found(self):
+        result = self.run_hnic(
+            "ALLOW READ /nope\n",
+            "READ /nope\n",
+            self.env("google-gmail", self.gmail_url))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Failed: file not found", result.stdout)
+
+    def test_unknown_profile_errors_cleanly(self):
+        with mock.patch.dict(os.environ,
+                             {"HNIC_MCP_URL": self.drive_url,
+                              "HNIC_MCP_PROFILE": "bogus"}):
+            client, error = mcp_adapter.build_client()
+            self.assertIsNone(client)
+            self.assertIn("bogus", error)
+            self.assertIn("google-drive", error)
+            self.assertIn("google-gmail", error)
+
+    def test_google_profile_endpoints(self):
+        # The registry, not the network: the profiles point at
+        # Google's own MCP endpoints.
+        self.assertEqual(
+            google_mcp_mapping.PROFILES["google-drive"].default_url,
+            "https://drivemcp.googleapis.com/mcp/v1")
+        self.assertEqual(
+            google_mcp_mapping.PROFILES["google-gmail"].default_url,
+            "https://gmailmcp.googleapis.com/mcp/v1")
+        self.assertIs(
+            google_mcp_mapping.PROFILES["google"],
+            google_mcp_mapping.PROFILES["google-drive"])
+        self.assertEqual(
+            google_mcp_mapping.PROFILES["google-drive"].search_tool,
+            "search_files")
+        self.assertEqual(
+            google_mcp_mapping.PROFILES["google-drive"].read_tool,
+            "read_file_content")
+        self.assertEqual(
+            google_mcp_mapping.PROFILES["google-gmail"].search_tool,
+            "search_threads")
+        self.assertEqual(
+            google_mcp_mapping.PROFILES["google-gmail"].read_tool,
+            "get_thread")
+
+
 class FakeMCPServer(http.server.ThreadingHTTPServer):
     """A stub MCP server: a fixed tool list, fixed files, and a
     log of every tools/call it received, so a test can prove a
@@ -1801,6 +2050,229 @@ class FakeMCPServer(http.server.ThreadingHTTPServer):
     def _error(call_id, code, message):
         return {"jsonrpc": "2.0", "id": call_id,
                 "error": {"code": code, "message": message}}
+
+
+class FakeGoogleDriveServer(FakeMCPServer):
+    """A stub Google Drive MCP server: Google-shaped tools and
+    answers, fixed files, and the same call log.
+
+    The search answers follow Google's query language for the
+    queries the mapping builds: title + parentId lookups for
+    folder and file resolution, parentId for direct children.
+    Folders come back as file objects with the Drive folder
+    mime type, the way Google's server returns them, so the
+    mapping's folder filter is exercised, not assumed.
+    """
+
+    FOLDERS = {("root", "clients"): "fld-clients",
+               ("fld-clients", "2026"): "fld-2026"}
+    FILES = {
+        "file-contract": {"id": "file-contract",
+                          "title": "contract-bartow.txt",
+                          "parentId": "fld-clients",
+                          "mimeType": "text/plain",
+                          "content": "contract\n"},
+        "file-contact": {"id": "file-contact",
+                         "title": "bartow-contact.txt",
+                         "parentId": "fld-clients",
+                         "mimeType": "text/plain",
+                         "content": "contact\n"},
+        "file-old": {"id": "file-old", "title": "old.txt",
+                     "parentId": "fld-2026",
+                     "mimeType": "text/plain",
+                     "content": "old\n"},
+    }
+
+    def __init__(self, address):
+        super().__init__(address, tools=["search_files",
+                                         "read_file_content"])
+
+    def _folder(self, folder_id):
+        return {"id": folder_id, "title": None,
+                "mimeType": google_mcp_mapping.FOLDER_MIME}
+
+    def _file_object(self, file_id):
+        entry = self.FILES[file_id]
+        return {"id": entry["id"], "title": entry["title"],
+                "parentId": entry["parentId"],
+                "mimeType": entry["mimeType"]}
+
+    def _ancestors(self, folder_id):
+        """Every folder id above a file or folder, up to root."""
+        chain = []
+        current = folder_id
+        while current != "root":
+            chain.append(current)
+            parent = None
+            for (p, _title), fid in self.FOLDERS.items():
+                if fid == current:
+                    parent = p
+                    break
+            if parent is None:
+                for entry in self.FILES.values():
+                    if entry["id"] == current:
+                        parent = entry["parentId"]
+                        break
+            if parent is None:
+                break
+            current = parent
+        return chain
+
+    def handle(self, request):
+        call_id = request.get("id")
+        method = request.get("method")
+        params = request.get("params", {})
+        if method in ("initialize", "tools/list"):
+            return super().handle(request)
+        if method == "tools/call":
+            name = params.get("name")
+            arguments = params.get("arguments", {})
+            self.tool_calls.append((name, arguments))
+            if name == "search_files":
+                return self._result(call_id, {
+                    "content": [{"type": "text", "text": json.dumps(
+                        {"files": self._drive_search(
+                            arguments.get("query", ""))})}]})
+            if name == "read_file_content":
+                file_id = arguments.get("fileId", "")
+                if file_id not in self.FILES:
+                    return self._error(call_id, -32002,
+                                       "not_found: no such file")
+                entry = self.FILES[file_id]
+                return self._result(call_id, {
+                    "content": [{"type": "text", "text": json.dumps(
+                        {"fileContent": entry["content"],
+                         "title": entry["title"]})}]})
+            return self._error(call_id, -32601,
+                               f"unknown tool: {name}")
+        return self._error(call_id, -32601,
+                           f"unknown method: {method}")
+
+    def _drive_search(self, query):
+        """Answer a Drive search query over the fixed files."""
+        folder_lookup = re.match(
+            r"title = '((?:[^'\\]|\\.)*)' and mimeType = "
+            r"'application/vnd\.google-apps\.folder' and "
+            r"parentId = '([^']+)'", query)
+        if folder_lookup:
+            title = folder_lookup.group(1).replace("\\'", "'")
+            parent = folder_lookup.group(2)
+            folder_id = self.FOLDERS.get((parent, title))
+            if folder_id is None:
+                return []
+            folder = self._folder(folder_id)
+            folder["title"] = title
+            folder["parentId"] = parent
+            return [folder]
+        file_lookup = re.match(
+            r"title = '((?:[^'\\]|\\.)*)' and "
+            r"parentId = '([^']+)'", query)
+        if file_lookup:
+            title = file_lookup.group(1).replace("\\'", "'")
+            parent = file_lookup.group(2)
+            return [self._file_object(fid)
+                    for fid, entry in self.FILES.items()
+                    if entry["title"] == title
+                    and entry["parentId"] == parent]
+        ancestors = re.match(r"'([^']+)' in ancestors", query)
+        if ancestors:
+            folder_id = ancestors.group(1)
+            found = []
+            for (parent, title), fid in self.FOLDERS.items():
+                if folder_id in self._ancestors(fid):
+                    folder = self._folder(fid)
+                    folder["title"] = title
+                    folder["parentId"] = parent
+                    found.append(folder)
+            for fid, entry in self.FILES.items():
+                if folder_id in self._ancestors(fid):
+                    found.append(self._file_object(fid))
+            return found
+        children = re.match(r"parentId = '([^']+)'", query)
+        if children:
+            parent = children.group(1)
+            found = []
+            for (p, title), fid in self.FOLDERS.items():
+                if p == parent:
+                    folder = self._folder(fid)
+                    folder["title"] = title
+                    folder["parentId"] = p
+                    found.append(folder)
+            for fid, entry in self.FILES.items():
+                if entry["parentId"] == parent:
+                    found.append(self._file_object(fid))
+            return found
+        return []
+
+
+class FakeGoogleGmailServer(FakeMCPServer):
+    """A stub Google Gmail MCP server: Google-shaped tools and
+    answers, fixed threads, and the same call log."""
+
+    THREADS = {
+        "t1": {"id": "t1", "messages": [
+            {"id": "m1", "subject": "Board prep",
+             "sender": "amy@example.com",
+             "date": "2026-12-01T00:00:00Z",
+             "plaintextBody": "board prep\n"}]},
+        "t2": {"id": "t2", "messages": [
+            {"id": "m2", "subject": "Hello",
+             "sender": "bob@example.com",
+             "date": "2026-12-02T00:00:00Z",
+             "plaintextBody": "hello\n"}]},
+    }
+
+    def __init__(self, address):
+        super().__init__(address, tools=["search_threads",
+                                         "get_thread"])
+
+    def handle(self, request):
+        call_id = request.get("id")
+        method = request.get("method")
+        params = request.get("params", {})
+        if method in ("initialize", "tools/list"):
+            return super().handle(request)
+        if method == "tools/call":
+            name = params.get("name")
+            arguments = params.get("arguments", {})
+            self.tool_calls.append((name, arguments))
+            if name == "search_threads":
+                query = arguments.get("query", "")
+                threads = self._gmail_search(query)
+                return self._result(call_id, {
+                    "content": [{"type": "text", "text": json.dumps(
+                        {"threads": threads})}]})
+            if name == "get_thread":
+                thread_id = arguments.get("threadId", "")
+                if thread_id not in self.THREADS:
+                    return self._error(call_id, -32002,
+                                       "not_found: no such thread")
+                return self._result(call_id, {
+                    "content": [{"type": "text", "text": json.dumps(
+                        self.THREADS[thread_id])}]})
+            return self._error(call_id, -32601,
+                               f"unknown tool: {name}")
+        return self._error(call_id, -32601,
+                           f"unknown method: {method}")
+
+    def _gmail_search(self, query):
+        """Answer a Gmail search over the fixed threads.
+
+        No query means all threads. A subject: query matches
+        subjects; anything else matches subject or sender.
+        """
+        if not query:
+            return list(self.THREADS.values())
+        if query.startswith("subject:"):
+            needle = query[len("subject:"):].lower()
+            return [t for t in self.THREADS.values()
+                    if any(needle in m.get("subject", "").lower()
+                           for m in t["messages"])]
+        needle = query.lower()
+        return [t for t in self.THREADS.values()
+                if any(needle in m.get("subject", "").lower()
+                       or needle in m.get("sender", "").lower()
+                       for m in t["messages"])]
 
 
 class FakeMCPHandler(http.server.BaseHTTPRequestHandler):
